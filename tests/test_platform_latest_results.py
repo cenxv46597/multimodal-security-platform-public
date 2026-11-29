@@ -25,6 +25,34 @@ class LatestResultsTests(unittest.TestCase):
         self.assertEqual([x['agree'] for x in data['prompt_metrics']], [4,2,4])
         self.assertEqual([x['target_hit'] for x in data['engineering8']], [0,0,1,0])
         self.assertEqual([x['correct'] for x in data['cloud_clean'][0]['metrics']], [6,9,11])
+        self.assertEqual(data['cohort120']['total_generated_pairs'], 120)
+        self.assertEqual(
+            [(m['id'], m['denominator'], m['adv_wrong'], m['adv_hit'], m['rand_wrong']) for m in data['cohort120']['models']],
+            [
+                ('mplug1b', 114, 55, 32, 5),
+                ('internvl2b', 113, 64, 31, 11),
+                ('internvl1b', 99, 48, 16, 10),
+                ('glm2b', 94, 35, 13, 8),
+            ],
+        )
+        self.assertEqual(
+            [(c['id'], c['adv_wrong'], c['adv_hit']) for c in data['cohort120']['by_class_internvl2b']],
+            [('car', 18, 0), ('aircraft', 19, 17), ('harbor', 15, 12), ('tank', 12, 2), ('ship', 0, 0), ('bridge', 0, 0)],
+        )
+        self.assertEqual(
+            [(x['id'], x['internvl2b_wrong'], x['internvl2b_hit']) for x in data['swap_ablation']['items']],
+            [('ship', 1, 0), ('bridge', 0, 0)],
+        )
+
+    def test_tampered_cohort120_summary_rejected(self):
+        real = latest_results._digest
+        def altered(path):
+            if path.name == 'summary_allmodels_full120.json':
+                return '0' * 64
+            return real(path)
+        with mock.patch.object(latest_results, '_digest', side_effect=altered):
+            with self.assertRaises(ValueError):
+                latest_results.load()
 
     def test_changed_cloud_evidence_rejected(self):
         real = latest_results._digest
@@ -44,6 +72,9 @@ class LatestResultsTests(unittest.TestCase):
             with opener.open(f'http://127.0.0.1:{httpd.server_address[1]}/api/latest-results',timeout=10) as response:
                 data=json.loads(response.read().decode('utf-8'))
                 self.assertEqual(data['cloud_groups'][0]['metrics'][3]['wrong'],7)
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            with opener.open(f'http://127.0.0.1:{httpd.server_address[1]}/app.js?v=20261126-3',timeout=10) as response:
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
         finally:
             httpd.shutdown();httpd.server_close()
 

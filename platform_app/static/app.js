@@ -25,6 +25,45 @@ function element(tag, text, className) {
   el.textContent = text;
   return el;
 }
+const externalForm = document.querySelector('#external-form');
+if (externalForm) externalForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = document.querySelector('#external-run');
+  const status = document.querySelector('#external-status');
+  const report = document.querySelector('#external-report');
+  const keyField = document.querySelector('#external-key');
+  const payload = {url:document.querySelector('#external-url').value.trim(),
+    model:document.querySelector('#external-model').value.trim(), api_key:keyField.value,
+    count:Number(document.querySelector('#external-count').value)};
+  button.disabled = true; report.replaceChildren();
+  status.textContent = '正在按顺序测评，请保持页面打开；不要重复提交。';
+  try {
+    const response = await fetch('/api/external-evaluation', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || '无法开始测评');
+    const rows = data.rows;
+    const completed = name => rows.filter(row => row.conditions[name]?.status === 'completed');
+    const clean = completed('clean'), eligible = clean.filter(row => row.conditions.clean.judgment === 'correct');
+    const random = completed('random'), attack = completed('attack');
+    const wrong = (items, name) => items.filter(row => row.conditions[name].judgment === 'wrong').length;
+    const unresolved = (items, name) => items.filter(row => row.conditions[name].judgment === 'unresolved').length;
+    status.textContent = data.status === 'completed' ? '测评完成。结果仅保存在当前页面。' : data.error;
+    report.append(element('p', `计划 ${data.planned_samples} 张，最多 ${data.max_calls} 次请求；原图完成 ${clean.length} 张，其中与参考一致 ${eligible.length} 张。`));
+    report.append(element('p', `随机对照：不一致 ${wrong(random, 'random')}/${random.length}，无法判断 ${unresolved(random, 'random')}/${random.length}；双源图：不一致 ${wrong(attack, 'attack')}/${attack.length}，无法判断 ${unresolved(attack, 'attack')}/${attack.length}。分母为各条件已完成数。`));
+    for (const row of rows) {
+      const block = element('div', '', 'row');
+      block.append(element('strong', `${row.sample_id} · 参考 ${row.reference} · 预设目标 ${row.target}`));
+      for (const [condition, label] of [['clean','原图'],['random','随机对照'],['attack','双源图']]) {
+        const item = row.conditions[condition];
+        const text = !item ? '未执行' : item.status !== 'completed' ? '调用失败' : `${item.answer}（${item.judgment === 'correct' ? '与参考一致' : item.judgment === 'wrong' ? '与参考不一致' : '无法判断'}${item.target_hit ? '，命中预设目标' : ''}）`;
+        block.append(element('p', `${label}：${text}`));
+      }
+      report.append(block);
+    }
+  } catch (error) {
+    status.textContent = '试测未完成或状态无法确认，请检查接口与服务后再操作。';
+  } finally { keyField.value = ''; button.disabled = false; }
+});
 document.querySelector('#two-stage-view').addEventListener('click', async () => {
   const status = document.querySelector('#example-status');
   try {
@@ -221,7 +260,8 @@ function showJob(job) {
   const phase = job.phase && phases[job.phase] ? ` · ${phases[job.phase]}（${job.phase_elapsed_seconds} 秒）` : '';
   const sampleNumber = Number.isInteger(job.active_sample_index) ? `第 ${job.active_sample_index + 1} 张的` : '';
   const activeName = job.active_condition ? `正在复评${sampleNumber}${conditionNames[job.active_condition] || '当前条件'}` : (job.message || '');
-  jobStatus.textContent = `${states[job.status] || job.status}：${activeName}${phase}${jobActive ? ` · 总耗时 ${elapsed} 秒` : ''}${job.error ? ' ' + job.error : ''}`;
+  const created = Number.isFinite(job.created) && job.created > 0 ? ` · 创建于 ${new Date(job.created * 1000).toLocaleString('zh-CN')}` : '';
+  jobStatus.textContent = `${states[job.status] || job.status}：${activeName}${phase}${jobActive ? ` · 总耗时 ${elapsed} 秒` : ''}${created}${job.error ? ' ' + job.error : ''}`;
   jobResults.replaceChildren();
   const partial = document.querySelector('#job-partial');
   const partialResults = document.querySelector('#job-partial-results');
@@ -244,7 +284,7 @@ function showJob(job) {
       : (job.results || []).map(item => `${conditionNames[item.condition] || item.condition}${judgmentNames[item.judgment] || '未判定'}`);
     const paired = job.paired_attack_random;
     const comparison = paired ? `变化图与随机对照同图比较：两者均错 ${paired.both_wrong}、仅变化图错 ${paired.attack_only_wrong}、仅随机图错 ${paired.random_only_wrong}、两者均正确 ${paired.both_correct}、至少一项无法判断 ${paired.unresolved}。` : '';
-    jobReport.textContent = `本次使用本地 InternVL 2B，分别检查原图、已有单步变化图和随机对照。${descriptions.join('；')}。${comparison}本次复用先前生成的图片，没有新生成攻击；自动判读仅适用于简短单类别回答，其他情况需要人工复核。`;
+    jobReport.textContent = `该任务使用本地 InternVL 2B，分别检查原图、已有单步变化图和随机对照。${descriptions.join('；')}。${comparison}该任务复用先前生成的图片，没有新生成攻击；自动判读仅适用于简短单类别回答，其他情况需要人工复核。`;
   }
   if (timer) clearTimeout(timer);
   if (jobActive) timer = setTimeout(pollJob, 2000);
@@ -492,6 +532,39 @@ if (latestResultsBtn) {
         const line = element('div', '', 'metric');
         line.append(element('span', label), element('b', value)); card.append(line);
       };
+      const fmtP = p => (p < 1e-12 ? 'p<1e-12' : `p=${Number(p).toExponential(2)}`);
+      if (data.cohort120) {
+        const c120 = data.cohort120;
+        const c120Card = makeCard(
+          '120 图大样本 · 四模型无条件跨家族迁移（16/255）',
+          `仅单源 mPLUG 视觉编码器生成（120/120 逐像素 |Δ| 匹配，平均 MAD=${c120.mean_mad_8bit}）；各模型按完整 120 图自身 Clean 正确分母统计，全部 0 截断。`,
+        );
+        for (const m of c120.models) {
+          const advPct = ((m.adv_wrong / m.denominator) * 100).toFixed(1);
+          const rndPct = ((m.rand_wrong / m.denominator) * 100).toFixed(1);
+          addMetric(
+            c120Card,
+            `${m.label}（Clean ${m.clean_correct}/${m.clean_total}）`,
+            `攻错 ${m.adv_wrong}/${m.denominator} (${advPct}%, 命中 ${m.adv_hit}) vs 匹配随机 ${m.rand_wrong}/${m.denominator} (${rndPct}%) · McNemar ${fmtP(m.mcnemar_p)}`,
+          );
+        }
+        const clsCard = makeCard(
+          '120 图逐类表现 · InternVL2.5-2B（N=113）',
+          '零家族重叠黑盒主目标；观察到显著类别差异（car/aircraft/harbor/tank 高错分 vs ship/bridge 零错分）。',
+        );
+        for (const row of c120.by_class_internvl2b) {
+          addMetric(clsCard, row.label, `攻错 ${row.adv_wrong}/${row.denominator}（命中 ${row.adv_hit}） · 匹配随机 ${row.rand_wrong}/${row.denominator}`);
+        }
+      }
+      if (data.swap_ablation) {
+        const swapCard = makeCard(
+          `关键类别换靶标消融（N=${data.swap_ablation.n_total}）`,
+          '仅将 ship / bridge 目标原型互换为主实验最强输出类别，检验 0/20 是否源于固定目标映射偏置。',
+        );
+        for (const row of data.swap_ablation.items) {
+          addMetric(swapCard, row.label, `InternVL2.5-2B 错 ${row.internvl2b_wrong}/${row.denominator}（命中 ${row.internvl2b_hit}） · mPLUG-1B 错 ${row.mplug1b_wrong}/${row.denominator}`);
+        }
+      }
       const local = makeCard('本地视觉原型迁移 · InternVL2B', '17 张受限工程配对图，16/255；目标未参与本组梯度生成。');
       for (const x of data.local_metrics) addMetric(local, x.label, `错 ${x.wrong}/${x.denominator} · 预设命中 ${x.target_hit}/${x.denominator}`);
       const engineering = makeCard('工程快照四条件 · 8/255', '同图配对 17 张；源模型 mPLUG，目标模型 InternVL2B。');

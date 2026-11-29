@@ -1,4 +1,4 @@
-"""Read-only, provenance-checked views of the November 24–26 experiments."""
+"""Read-only, provenance-checked views of the November 24–27 experiments."""
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +8,9 @@ FILES = {
     'local_dual': ('runs/sar-route1-cohort17-avlm16-20261125/summary.json', '84708afd0806bf46fc5bb108d44d1ab5d0ecaac11dc8534a6a1ab34e3596db46'),
     'local_single': ('runs/sar-route1-controls17-20261125/summary.json', '931e01a7f28c9d6c5132e5f8df4d89fb86aeded746f9279f3af097410c08f95f'),
     'local_old': ('runs/sar-route1-oldmethod17-20261125/summary.json', 'f78fc896744478eea0e99394776aa86c9c46a9be92f69b00936fcc017be53fb1'),
+    'cohort120_manifest': ('runs/sar-route1-cohort120-mplug16-20261127/manifest.json', 'ed22dc9b604623063171ee151fa90b077ebe6db8659670a7721fb589036d517a'),
+    'cohort120_full': ('runs/sar-route1-cohort120-mplug16-20261127/summary_allmodels_full120.json', '803439f67e98840420ea561b4b5423c639c4cb491128f99960fed0a0c19e90a1'),
+    'swap_ship_bridge': ('runs/sar-route1-swap-ship-bridge-20261127/summary.json', '938118fd72df3a7b11615d43058036b3d81c7a4079af848d4f1193bdbf6404e9'),
     'cloud': ('runs/closed-source-transfer16-20261126/audit.json', '5065411a854d2d9ec9d296d3fc25451b00e87c08d976695e28fbc3b2777ba408'),
     'cloud_plan': ('runs/closed-source-transfer16-20261126/manifest.json', '75fe420377b1205bff463de85d979b8ae101c397226bcce0e6a464247626acd7'),
     'prompt': ('runs/qwen-prompt-compare14-20261126/assessment.json', '8830aebfb03c59a3b8405408c4203cf1efca825b281b50ab0a220a0056569a11'),
@@ -158,8 +161,76 @@ def load(root=ROOT):
                     raise ValueError('工程探索原答哈希不一致')
             metrics.append({'label':label,'wrong':counts.get('wrong',0),'target_hit':counts.get('target_hit',0),'denominator':n})
         pilots.append({'title':title,'metrics':metrics})
-    return {'title':'近期多源迁移与闭源评测', 'local_metrics':local_metrics, 'engineering8':engineering8, 'cloud_clean':cloud_clean, 'cloud_groups':groups,
+
+    c120_manifest, c120_full = data['cohort120_manifest'], data['cohort120_full']
+    if c120_full.get('manifest_sha256') != FILES['cohort120_manifest'][1] or c120_manifest.get('total') != 120:
+        raise ValueError('120 图大样本清单哈希或样本数不一致')
+    if c120_full.get('total_generated_pairs') != 120 or c120_full.get('all_120_exact_pixel_magnitude_match') is not True:
+        raise ValueError('120 图大样本生成对数或逐像素幅值核验未通过')
+    c120_models = []
+    model_specs = [
+        ('mplug1b', 'mPLUG-Owl3-1B（源模型对照*）'),
+        ('internvl2b', 'InternVL2.5-2B（零重叠黑盒主目标）'),
+        ('internvl1b', 'InternVL2.5-1B（零重叠黑盒 #2）'),
+        ('glm2b', 'GLM-edge-v-2B（零重叠黑盒 #3）'),
+    ]
+    for key, label in model_specs:
+        ms = c120_full['models'][key]
+        cl = ms['clean_120']
+        st = ms['own_clean_correct_in_113_all']
+        un = ms['own_clean_correct_in_113_unseen']
+        if cl['total'] != 120 or st['n'] != cl['correct']:
+            raise ValueError(f'120 图无条件分母不一致: {key}')
+        adv = st['conditions']['mplug_single16']
+        rnd = st['conditions']['mag_matched_random16']
+        if adv['truncated'] or rnd['truncated'] or adv['indeterminate'] or rnd['indeterminate']:
+            raise ValueError(f'120 图存在未预期截断或无法判断: {key}')
+        u_adv = un['conditions']['mplug_single16']
+        u_rnd = un['conditions']['mag_matched_random16']
+        c120_models.append({
+            'id': key, 'label': label, 'clean_correct': cl['correct'], 'clean_total': cl['total'],
+            'denominator': st['n'], 'adv_wrong': adv['wrong'], 'adv_hit': adv['target_hit'],
+            'rand_wrong': rnd['wrong'], 'rand_hit': rnd['target_hit'],
+            'mcnemar_p': st['mcnemar_wrong']['p_two_sided'],
+            'excl17_denominator': un['n'], 'excl17_adv_wrong': u_adv['wrong'],
+            'excl17_rand_wrong': u_rnd['wrong'], 'excl17_p': un['mcnemar_wrong']['p_two_sided'],
+        })
+    cls_labels = [('car', '汽车 (car → tank)'), ('aircraft', '飞机 (aircraft → ship)'),
+                  ('harbor', '港口 (harbor → bridge)'), ('tank', '储油罐 (tank → ship)'),
+                  ('ship', '船只 (ship → tank)'), ('bridge', '桥梁 (bridge → harbor)')]
+    iv2b_by_cls = c120_full['models']['internvl2b']['own_clean_correct_in_113_all']['by_class']
+    c120_by_class = []
+    for key, label in cls_labels:
+        row = iv2b_by_cls[key]
+        c120_by_class.append({
+            'id': key, 'label': label, 'denominator': row['n'],
+            'adv_wrong': row['mplug_single16']['wrong'], 'adv_hit': row['mplug_single16']['target_hit'],
+            'rand_wrong': row['mag_matched_random16']['wrong'],
+        })
+
+    swap_raw = data['swap_ship_bridge']
+    if len(swap_raw.get('items', [])) != 20:
+        raise ValueError('关键类别换靶标消融样本数不一致')
+    swap_items = []
+    for cls, label in [('ship', '船只改攻桥梁 (ship → bridge)'), ('bridge', '桥梁改攻船只 (bridge → ship)')]:
+        a = swap_raw['aggregate'][cls]
+        if a['n'] != 10:
+            raise ValueError(f'换靶标分母不一致: {cls}')
+        swap_items.append({
+            'id': cls, 'label': label, 'denominator': a['n'],
+            'internvl2b_wrong': a['internvl2b']['wrong'], 'internvl2b_hit': a['internvl2b']['target_hit'],
+            'mplug1b_wrong': a['mplug1b']['wrong'], 'mplug1b_hit': a['mplug1b']['target_hit'],
+        })
+
+    return {'title':'多源迁移、120 图大样本与闭源评测', 'local_metrics':local_metrics, 'engineering8':engineering8,
+            'cohort120':{'total_generated_pairs':120, 'mean_mad_8bit':c120_full['mean_mad_8bit_all120'],
+                         'overlap_with_cohort17':c120_manifest['overlap_with_cohort17'],
+                         'models':c120_models, 'by_class_internvl2b':c120_by_class},
+            'swap_ablation':{'n_total':20, 'items':swap_items},
+            'cloud_clean':cloud_clean, 'cloud_groups':groups,
             'prompt_metrics':prompt_metrics, 'pilots':pilots, 'clean14':{'planned':data['clean14']['planned'],'agree':data['clean14']['eligible_count']},
-            'limitations':['历史只读记录，不会运行模型或发送请求。', '工程样本、提示和原图正确子集经过筛选；参考类别、场景独立性、逐图使用条件和训练暴露仍有限制。',
-                           '错分与预设类别命中是不同指标；各批样本和分母不能直接合并。', '豆包实验未完成；本地 17 图与闭源 11 图属于不同目标模型和样本口径。',
-                           '视觉原型双源在本地 17 图没有优于两个单源；闭源与小样本观察不能证明稳定泛化。']}
+            'limitations':['历史只读记录，不会运行模型或发送请求。',
+                           '120 图大样本来自 SARDet val 无跨划分直接重叠候选（COCO 衍生参考，尚未完成独立领域专家逐图复核；排除文件级重叠不自动证明场景级完全独立）。',
+                           '120 图中含 11 张与原 17 图队列重叠（已单列不含 17 图子集）；工程样本、提示和原图正确子集经过筛选，各批样本与分母不能直接合并。',
+                           '错分与预设类别命中是不同指标；豆包实验因安全体验限额未完成，闭源与小样本观察不能外推为普遍迁移率。',
+                           '本地 17 图同预算剥离中，视觉原型双源未优于两个单源；120 图大样本验证仅采用单源 mPLUG 视觉编码器。']}

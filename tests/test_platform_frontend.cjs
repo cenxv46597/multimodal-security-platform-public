@@ -26,7 +26,12 @@ async function fetchMock(path, options = {}) {
   const url = new URL(path, 'http://127.0.0.1:8765');
   if (url.pathname === '/api/latest-results' && latestUnavailable) return {ok:false, json:async()=>({error:'记录无法核验'})};
   let data;
-  if (url.pathname === '/api/latest-results') data = {local_metrics:[{label:'双源',wrong:9,target_hit:5,denominator:17}],
+  if (url.pathname === '/api/latest-results') data = {
+    cohort120:{total_generated_pairs:120,mean_mad_8bit:11.7066,overlap_with_cohort17:11,
+      models:[{id:'internvl2b',label:'InternVL2.5-2B（零重叠黑盒主目标）',clean_correct:113,clean_total:120,denominator:113,adv_wrong:64,adv_hit:31,rand_wrong:11,rand_hit:3,mcnemar_p:3.1e-15}],
+      by_class_internvl2b:[{id:'aircraft',label:'飞机 (aircraft → ship)',denominator:20,adv_wrong:19,adv_hit:17,rand_wrong:2}]},
+    swap_ablation:{n_total:20,items:[{id:'ship',label:'船只改攻桥梁 (ship → bridge)',denominator:10,internvl2b_wrong:1,internvl2b_hit:0,mplug1b_wrong:1,mplug1b_hit:0}]},
+    local_metrics:[{label:'双源',wrong:9,target_hit:5,denominator:17}],
     engineering8:[{label:'定向',source_correct:0,source_hit:17,target_correct:16,target_hit:1,denominator:17}],
     cloud_clean:[{title:'百炼原图',metrics:[{label:'六示例',correct:11,truncated:0,denominator:17}]}],
     cloud_groups:[{title:'百炼',completed:44,planned:44,metrics:[{label:'双源',wrong:7,target_hit:3,completed:11,planned:11}]},
@@ -121,11 +126,14 @@ async function main() {
   await elements.get('#latest-results-view').listeners.click();
   assert.equal(elements.get('#latest-results').hidden, false);
   const latestCards = elements.get('#latest-results-cards').children;
-  assert.equal(latestCards.length, 7);
-  assert.match(latestCards[0].children[2].children[1].textContent, /错 9\/17/);
-  assert.match(latestCards[1].children[2].children[1].textContent, /源命中 17\/17/);
-  assert.match(latestCards[3].children[2].children[1].textContent, /错 7\/11/);
-  assert.match(latestCards[4].children[2].children[1].textContent, /暂无完成结果/);
+  assert.equal(latestCards.length, 10);
+  assert.match(latestCards[0].children[2].children[1].textContent, /攻错 64\/113/);
+  assert.match(latestCards[1].children[2].children[1].textContent, /攻错 19\/20/);
+  assert.match(latestCards[2].children[2].children[1].textContent, /InternVL2\.5-2B 错 1\/10/);
+  assert.match(latestCards[3].children[2].children[1].textContent, /错 9\/17/);
+  assert.match(latestCards[4].children[2].children[1].textContent, /源命中 17\/17/);
+  assert.match(latestCards[6].children[2].children[1].textContent, /错 7\/11/);
+  assert.match(latestCards[7].children[2].children[1].textContent, /暂无完成结果/);
   assert.match(elements.get('#latest-results-limitations').children[1].textContent, /非独立测试/);
   latestUnavailable = true;
   await elements.get('#latest-results-view').listeners.click();
@@ -136,6 +144,7 @@ async function main() {
   assert.equal(elements.get('#injection-risk').hidden, false);
   assert.match(elements.get('#saved-report').children[1].textContent, /deepseek-flash/);
   assert.equal(elements.get('#job-report-section').hidden, false);
+  assert.match(elements.get('#job-status').textContent, /创建于/);
   assert.equal(elements.get('#dataset-gallery').children.length, 1);
   assert.match(elements.get('#job-report').textContent, /本地 InternVL 2B/);
   assert.equal(elements.get('#job-results').children.length, 3);
