@@ -6,12 +6,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import catalog
 import datasets
+import external_evaluation
 import historical_report
 import jobs
 import latest_results
 import report_inputs
 import recent_experiments_report
 import saved_report
+import transform_simulator
 import two_stage_report
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,13 +46,40 @@ class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(STATIC), **kwargs)
 
+    def end_headers(self):
+        # The dashboard is a local development tool; stale HTML or JS can
+        # misrepresent the currently running version after an update.
+        self.send_header('Cache-Control', 'no-store')
+        super().end_headers()
+
     def do_GET(self):
         parts = urlsplit(self.path)
         if parts.path == '/api/latest-results':
             try:
                 self.send_json(latest_results.load(), 200)
             except (OSError, ValueError, KeyError, TypeError):
-                self.send_json({'error': '最新实验记录缺失或无法核验'}, 503)
+                self.send_json({'error': '最新实验记录缺失或无法核验。请检查本机历史记录与哈希；公开仓库不包含全部原始材料。'}, 503)
+            return
+        if parts.path.startswith('/api/charts/'):
+            chart_id = parts.path.removeprefix('/api/charts/')
+            try:
+                self.send_bytes(latest_results.chart_bytes(chart_id), 200, 'image/png')
+            except KeyError:
+                self.send_json({'error': '图表不存在'}, 404)
+            except OSError:
+                self.send_json({'error': '图表文件不可用'}, 503)
+            return
+        if parts.path == '/api/simulate-transform':
+            params = parse_qs(parts.query, keep_blank_values=True)
+            try:
+                idx = int(params.get('index', ['0'])[0])
+                mode = params.get('mode', ['speckle_mul'])[0]
+                target = params.get('target', ['tank'])[0]
+                self.send_json(transform_simulator.simulate(idx, mode, target), 200)
+            except ValueError as exc:
+                self.send_json({'error': str(exc)}, 400)
+            except OSError:
+                self.send_json({'error': '本地开发图像不可用'}, 503)
             return
         if parts.path == '/api/two-stage-report':
             try:
@@ -161,12 +190,17 @@ class Handler(SimpleHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if length < 2 or length > 1024:
+            if length < 2 or length > (8192 if self.path == '/api/external-evaluation' else 1024):
                 raise ValueError('请求长度不正确')
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise ValueError('请求格式不正确')
-            if self.path == '/api/jobs' and set(payload) in ({'kind', 'selection'}, {'kind', 'selection', 'sample_indices'}) and payload['kind'] == 'local_reeval' and isinstance(payload['selection'], dict):
+            if self.path == '/api/external-evaluation':
+                try:
+                    self.send_json(external_evaluation.evaluate(payload), 200)
+                except (OSError, KeyError, TypeError, ValueError):
+                    self.send_json({'error': '配置无效，或本地实验材料缺失、无法通过核验。请检查接口配置和实验文件。'}, 400)
+            elif self.path == '/api/jobs' and set(payload) in ({'kind', 'selection'}, {'kind', 'selection', 'sample_indices'}) and payload['kind'] == 'local_reeval' and isinstance(payload['selection'], dict):
                 if catalog.validate(payload['selection'])['mode'] != 'local_reeval':
                     raise ValueError('所选配置不能启动本地复评。')
                 self.send_json({'id': jobs.create(payload.get('sample_indices'))}, 202)
@@ -186,7 +220,6 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)

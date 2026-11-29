@@ -43,6 +43,15 @@ class LatestResultsTests(unittest.TestCase):
             [(x['id'], x['internvl2b_wrong'], x['internvl2b_hit']) for x in data['swap_ablation']['items']],
             [('ship', 1, 0), ('bridge', 0, 0)],
         )
+        self.assertEqual(
+            [(m['id'], m['clean_blank_n'], m['attack_hit'], m['inject_meta_wrong'], m['fewshot_wrong']) for m in data['prompt_typo60']['models']],
+            [('glm2b', 31, 18, 19, 21), ('internvl2b', 46, 12, 5, 8), ('mplug1b', 50, 9, 0, 26)],
+        )
+        self.assertEqual(
+            [(m['id'], m['denominator'], m['blur_wrong'], m['speckle_wrong'], m['contrast_wrong']) for m in data['natural_corruption120']['models']],
+            [('internvl2b', 113, 42, 9, 3), ('glm2b', 94, 37, 6, 10), ('mplug1b', 114, 49, 11, 4)],
+        )
+        self.assertEqual(len(data['charts']), 7)
 
     def test_tampered_cohort120_summary_rejected(self):
         real = latest_results._digest

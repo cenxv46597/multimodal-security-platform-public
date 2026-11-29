@@ -31,6 +31,10 @@ async function fetchMock(path, options = {}) {
       models:[{id:'internvl2b',label:'InternVL2.5-2B（零重叠黑盒主目标）',clean_correct:113,clean_total:120,denominator:113,adv_wrong:64,adv_hit:31,rand_wrong:11,rand_hit:3,mcnemar_p:3.1e-15}],
       by_class_internvl2b:[{id:'aircraft',label:'飞机 (aircraft → ship)',denominator:20,adv_wrong:19,adv_hit:17,rand_wrong:2}]},
     swap_ablation:{n_total:20,items:[{id:'ship',label:'船只改攻桥梁 (ship → bridge)',denominator:10,internvl2b_wrong:1,internvl2b_hit:0,mplug1b_wrong:1,mplug1b_hit:0}]},
+    prompt_typo60:{total_images:60,models:[{id:'glm2b',label:'GLM-edge-v-2B',clean_n:45,clean_blank_n:31,noninstr_hit:7,attack_hit:18,inject_meta_wrong:19,fewshot_wrong:21}]},
+    natural_corruption120:{distortion_summary:{contrast_shift:{mean_mad_8bit:18.26},speckle_mul:{mean_mad_8bit:11.0},downsample_blur:{mean_mad_8bit:11.81}},
+      models:[{id:'internvl2b',label:'InternVL2.5-2B',denominator:113,adv_wrong:64,blur_wrong:42,speckle_wrong:9,contrast_wrong:3,occlusion_wrong:8}]},
+    charts:[{id:'fig1',title:'120 图迁移'}],
     local_metrics:[{label:'双源',wrong:9,target_hit:5,denominator:17}],
     engineering8:[{label:'定向',source_correct:0,source_hit:17,target_correct:16,target_hit:1,denominator:17}],
     cloud_clean:[{title:'百炼原图',metrics:[{label:'六示例',correct:11,truncated:0,denominator:17}]}],
@@ -126,14 +130,17 @@ async function main() {
   await elements.get('#latest-results-view').listeners.click();
   assert.equal(elements.get('#latest-results').hidden, false);
   const latestCards = elements.get('#latest-results-cards').children;
-  assert.equal(latestCards.length, 10);
+  assert.equal(latestCards.length, 12);
   assert.match(latestCards[0].children[2].children[1].textContent, /攻错 64\/113/);
   assert.match(latestCards[1].children[2].children[1].textContent, /攻错 19\/20/);
   assert.match(latestCards[2].children[2].children[1].textContent, /InternVL2\.5-2B 错 1\/10/);
-  assert.match(latestCards[3].children[2].children[1].textContent, /错 9\/17/);
-  assert.match(latestCards[4].children[2].children[1].textContent, /源命中 17\/17/);
-  assert.match(latestCards[6].children[2].children[1].textContent, /错 7\/11/);
-  assert.match(latestCards[7].children[2].children[1].textContent, /暂无完成结果/);
+  assert.match(latestCards[3].children[2].children[1].textContent, /指令横幅命中 18\/31/);
+  assert.match(latestCards[4].children[2].children[1].textContent, /2×模糊 42\/113/);
+  assert.match(latestCards[5].children[2].children[1].textContent, /错 9\/17/);
+  assert.match(latestCards[6].children[2].children[1].textContent, /源命中 17\/17/);
+  assert.match(latestCards[8].children[2].children[1].textContent, /错 7\/11/);
+  assert.match(latestCards[9].children[2].children[1].textContent, /暂无完成结果/);
+  assert.equal(elements.get('#latest-results-charts').children.length, 1);
   assert.match(elements.get('#latest-results-limitations').children[1].textContent, /非独立测试/);
   latestUnavailable = true;
   await elements.get('#latest-results-view').listeners.click();

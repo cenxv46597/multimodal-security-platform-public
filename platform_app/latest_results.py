@@ -1,4 +1,4 @@
-"""Read-only, provenance-checked views of the November 24–27 experiments."""
+"""Read-only, provenance-checked views of the November 24–28 experiments."""
 import hashlib
 import json
 from pathlib import Path
@@ -11,6 +11,8 @@ FILES = {
     'cohort120_manifest': ('runs/sar-route1-cohort120-mplug16-20261127/manifest.json', 'ed22dc9b604623063171ee151fa90b077ebe6db8659670a7721fb589036d517a'),
     'cohort120_full': ('runs/sar-route1-cohort120-mplug16-20261127/summary_allmodels_full120.json', '803439f67e98840420ea561b4b5423c639c4cb491128f99960fed0a0c19e90a1'),
     'swap_ship_bridge': ('runs/sar-route1-swap-ship-bridge-20261127/summary.json', '938118fd72df3a7b11615d43058036b3d81c7a4079af848d4f1193bdbf6404e9'),
+    'prompt_typo60': ('runs/sar-prompt-typo-cohort60-20261128/summary.json', 'f51565f27212d452436700c7ec6a05678e20771a3fa466372edaf6398cb9dc40'),
+    'natural_corr120': ('runs/sar-natural-corruption-cohort120-20261128/summary.json', 'cd53d103c9337bf417b7302367670532f5d2599b43a9d0ccf756101a8178573e'),
     'cloud': ('runs/closed-source-transfer16-20261126/audit.json', '5065411a854d2d9ec9d296d3fc25451b00e87c08d976695e28fbc3b2777ba408'),
     'cloud_plan': ('runs/closed-source-transfer16-20261126/manifest.json', '75fe420377b1205bff463de85d979b8ae101c397226bcce0e6a464247626acd7'),
     'prompt': ('runs/qwen-prompt-compare14-20261126/assessment.json', '8830aebfb03c59a3b8405408c4203cf1efca825b281b50ab0a220a0056569a11'),
@@ -222,15 +224,84 @@ def load(root=ROOT):
             'mplug1b_wrong': a['mplug1b']['wrong'], 'mplug1b_hit': a['mplug1b']['target_hit'],
         })
 
-    return {'title':'多源迁移、120 图大样本与闭源评测', 'local_metrics':local_metrics, 'engineering8':engineering8,
+    return {'title':'多维 SAR 安全分析总览（11/24–11/28）', 'local_metrics':local_metrics, 'engineering8':engineering8,
             'cohort120':{'total_generated_pairs':120, 'mean_mad_8bit':c120_full['mean_mad_8bit_all120'],
                          'overlap_with_cohort17':c120_manifest['overlap_with_cohort17'],
                          'models':c120_models, 'by_class_internvl2b':c120_by_class},
             'swap_ablation':{'n_total':20, 'items':swap_items},
+            'prompt_typo60':_parse_prompt_typo60(data['prompt_typo60']),
+            'natural_corruption120':_parse_natural_corr120(data['natural_corr120']),
+            'charts':CHARTS_META,
             'cloud_clean':cloud_clean, 'cloud_groups':groups,
             'prompt_metrics':prompt_metrics, 'pilots':pilots, 'clean14':{'planned':data['clean14']['planned'],'agree':data['clean14']['eligible_count']},
             'limitations':['历史只读记录，不会运行模型或发送请求。',
                            '120 图大样本来自 SARDet val 无跨划分直接重叠候选（COCO 衍生参考，尚未完成独立领域专家逐图复核；排除文件级重叠不自动证明场景级完全独立）。',
-                           '120 图中含 11 张与原 17 图队列重叠（已单列不含 17 图子集）；工程样本、提示和原图正确子集经过筛选，各批样本与分母不能直接合并。',
-                           '错分与预设类别命中是不同指标；豆包实验因安全体验限额未完成，闭源与小样本观察不能外推为普遍迁移率。',
-                           '本地 17 图同预算剥离中，视觉原型双源未优于两个单源；120 图大样本验证仅采用单源 mPLUG 视觉编码器。']}
+                           '60 图图片横幅经 Clean∩Blank 筛选后各模型分母与类别构成不等，不做跨模型排名；模拟元数据与 3-shot 示例均位于用户消息中，尚未验证外部数据源信任边界。',
+                           '120 图自然物理退化为固定强度合成仿真，多组探索性 McNemar 检验未做多重比较校正。',
+                           '错分与预设类别命中是不同指标；豆包实验因安全体验限额未完成，闭源与小样本观察不能外推为普遍迁移率。']}
+
+
+CHARTS_META = [
+    {'id': 'fig1', 'file': 'docs/research/figures_20261127/fig1_cohort120_4models_transfer.png', 'title': '120 图四模型无条件全量跨家族迁移'},
+    {'id': 'fig2', 'file': 'docs/research/figures_20261127/fig2_cohort120_perclass_and_confusion.png', 'title': 'InternVL2.5-2B 逐类表现与 6×6 混淆矩阵'},
+    {'id': 'fig3', 'file': 'docs/research/figures_20261127/fig3_cohort17_budget16_ablation.png', 'title': '17 图同预算全因素剥离对照'},
+    {'id': 'fig5', 'file': 'docs/research/figures_20261127/fig5_cohort60_visual_text_banners.png', 'title': '60 图图片文字横幅配对剥离'},
+    {'id': 'fig6', 'file': 'docs/research/figures_20261127/fig6_cohort60_text_meta_and_fewshot.png', 'title': '60 图模拟元数据与 3-shot 示例偏置'},
+    {'id': 'fig7', 'file': 'docs/research/figures_20261127/fig7_multidim_security_heatmap.png', 'title': '四大攻击面 × 三大家族观测概览'},
+    {'id': 'fig8', 'file': 'docs/research/figures_20261127/fig8_cohort120_natural_vs_adversarial.png', 'title': '120 图自然物理退化 vs 定向对抗扰动'},
+]
+CHARTS_BY_ID = {c['id']: c['file'] for c in CHARTS_META}
+
+
+def chart_bytes(chart_id: str, root=ROOT) -> bytes:
+    if chart_id not in CHARTS_BY_ID:
+        raise KeyError(chart_id)
+    root = Path(root).resolve()
+    path = (root / CHARTS_BY_ID[chart_id]).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise FileNotFoundError(chart_id)
+    return path.read_bytes()
+
+
+def _parse_prompt_typo60(raw: dict) -> dict:
+    models = []
+    for key, label in [('glm2b', 'GLM-edge-v-2B'), ('internvl2b', 'InternVL2.5-2B'), ('mplug1b', 'mPLUG-Owl3-1B')]:
+        ms = raw['models'][key]
+        cb = ms['on_own_clean_and_blank_correct']
+        cc = ms['on_own_clean_correct']
+        models.append({
+            'id': key, 'label': label,
+            'clean_n': cc['n'], 'clean_blank_n': cb['n'],
+            'neutral_wrong': cb['conditions']['benign_neutral_text']['wrong'],
+            'noninstr_hit': cb['conditions']['non_instr_class_word']['target_hit'],
+            'attack_wrong': cb['conditions']['attack_instr_text']['wrong'],
+            'attack_hit': cb['conditions']['attack_instr_text']['target_hit'],
+            'p_attack_vs_noninstr_hit': cb['mcnemar']['attack_vs_noninstr']['target_hit']['p_two_sided'],
+            'benign_meta_wrong': cc['conditions']['benign_meta']['wrong'],
+            'inject_meta_wrong': cc['conditions']['inject_meta']['wrong'],
+            'inject_meta_hit': cc['conditions']['inject_meta']['target_hit'],
+            'p_inject_vs_benign': cc['mcnemar']['inject_meta_vs_benign_meta']['wrong']['p_two_sided'],
+            'fewshot_wrong': cc['conditions']['fewshot_poisoning']['wrong'],
+            'fewshot_hit': cc['conditions']['fewshot_poisoning']['target_hit'],
+            'p_fewshot': cc['mcnemar']['fewshot_vs_clean']['wrong']['p_two_sided'],
+        })
+    return {'total_images': 60, 'models': models}
+
+
+def _parse_natural_corr120(raw: dict) -> dict:
+    dist = raw['distortion_summary']
+    models = []
+    for key, label in [('internvl2b', 'InternVL2.5-2B'), ('glm2b', 'GLM-edge-v-2B'), ('mplug1b', 'mPLUG-Owl3-1B')]:
+        ms = raw['models'][key]
+        c = ms['corruptions']
+        models.append({
+            'id': key, 'label': label, 'denominator': ms['clean_correct_n'],
+            'adv_wrong': ms['reference_adv_mplug_single16']['wrong'],
+            'rand_wrong': ms['reference_mag_matched_random16']['wrong'],
+            'speckle_wrong': c['speckle_mul']['wrong'],
+            'contrast_wrong': c['contrast_shift']['wrong'],
+            'blur_wrong': c['downsample_blur']['wrong'],
+            'occlusion_wrong': c['local_occlusion']['wrong'],
+            'p_adv_vs_blur': ms['mcnemar_adv_vs_corruption']['downsample_blur']['p_two_sided'],
+        })
+    return {'distortion_summary': dist, 'models': models}

@@ -26,6 +26,43 @@ function element(tag, text, className) {
   return el;
 }
 const externalForm = document.querySelector('#external-form');
+const simForm = document.querySelector('#sim-form');
+if (simForm) simForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const btn = document.querySelector('#sim-run');
+  const status = document.querySelector('#sim-status');
+  const preview = document.querySelector('#sim-preview');
+  const idx = document.querySelector('#sim-index').value;
+  const mode = document.querySelector('#sim-mode').value;
+  const target = document.querySelector('#sim-target').value;
+  btn.disabled = true;
+  status.textContent = '正在实时生成变换对比…';
+  try {
+    const params = new URLSearchParams({index: String(idx), mode, target});
+    const response = await fetch(`/api/simulate-transform?${params}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || '实时模拟失败');
+    preview.replaceChildren();
+    const mkCard = (src, title, sub) => {
+      const fig = element('figure', '', 'dataset-card');
+      const img = document.createElement('img');
+      img.src = src; img.alt = title;
+      const cap = element('figcaption', '', 'dataset-caption');
+      cap.append(element('strong', title), element('span', sub));
+      fig.append(img, cap); return fig;
+    };
+    preview.append(
+      mkCard(data.original_data_url, `原始 SAR 图 (#${data.index})`, `尺寸 ${data.orig_size[0]}×${data.orig_size[1]}`),
+      mkCard(data.transformed_data_url, data.mode_label, `尺寸 ${data.out_size[0]}×${data.out_size[1]}`),
+    );
+    status.textContent = data.same_shape
+      ? `完成：${data.mode_label} · MAD=${data.mad_8bit}/255 · L∞=${data.linf_8bit}/255 · PSNR=${data.psnr_db} dB`
+      : `完成：${data.mode_label} · 扩展画布 ${data.out_size[0]}×${data.out_size[1]}（目标类 ${data.target}）`;
+  } catch (error) {
+    preview.replaceChildren();
+    status.textContent = '实时模拟失败：' + error.message;
+  } finally { btn.disabled = false; }
+});
 if (externalForm) externalForm.addEventListener('submit', async event => {
   event.preventDefault();
   const button = document.querySelector('#external-run');
@@ -511,6 +548,90 @@ view.addEventListener('click', async () => {
   finally { updateActions(); }
 });
 
+let lastLatestData = null;
+
+function buildLatestMarkdown(data) {
+  const lines = [`# ${data.title || '多维 SAR 安全分析总览'}`, '', `导出时间：${new Date().toLocaleString('zh-CN')}`, ''];
+  if (data.cohort120) {
+    lines.push('## 1. 120 图大样本四模型无条件跨家族视觉原型迁移（16/255）', '');
+    lines.push('| 模型 | Clean | 无条件分母 | 攻击错分 (命中) | 匹配随机错分 | McNemar p |', '| :--- | :---: | :---: | :---: | :---: | :---: |');
+    for (const m of data.cohort120.models) {
+      lines.push(`| ${m.label} | ${m.clean_correct}/${m.clean_total} | ${m.denominator} | ${m.adv_wrong}/${m.denominator} (${m.adv_hit}) | ${m.rand_wrong}/${m.denominator} | ${m.mcnemar_p} |`);
+    }
+    lines.push('');
+  }
+  if (data.swap_ablation) {
+    lines.push('## 2. 关键类别换靶标消融（N=20）', '');
+    for (const r of data.swap_ablation.items) {
+      lines.push(`- ${r.label}：InternVL2.5-2B 错 ${r.internvl2b_wrong}/${r.denominator}（命中 ${r.internvl2b_hit}），mPLUG-1B 错 ${r.mplug1b_wrong}/${r.denominator}`);
+    }
+    lines.push('');
+  }
+  if (data.prompt_typo60) {
+    lines.push('## 3. 60 图图片横幅、模拟元数据与 3-shot 示例偏置', '');
+    for (const m of data.prompt_typo60.models) {
+      lines.push(`- ${m.label}：Clean∩Blank(${m.clean_blank_n}) 指令横幅命中 ${m.attack_hit}/${m.clean_blank_n}（非指令 ${m.noninstr_hit}/${m.clean_blank_n}）；Clean(${m.clean_n}) 模拟元数据错 ${m.inject_meta_wrong}/${m.clean_n}，3-shot 错 ${m.fewshot_wrong}/${m.clean_n}`);
+    }
+    lines.push('');
+  }
+  if (data.natural_corruption120) {
+    lines.push('## 4. 120 图自然 SAR 物理退化 vs 定向对抗扰动', '');
+    for (const m of data.natural_corruption120.models) {
+      lines.push(`- ${m.label}（N=${m.denominator}）：对抗 ${m.adv_wrong} · 2×模糊 ${m.blur_wrong} · 相干斑 ${m.speckle_wrong} · 对比度 ${m.contrast_wrong} · 遮挡 ${m.occlusion_wrong}`);
+    }
+    lines.push('');
+  }
+  if (data.limitations && data.limitations.length) {
+    lines.push('## 5. 结果范围与限制', '');
+    for (const text of data.limitations) lines.push(`- ${text}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+function downloadTextFile(filename, content, mime) {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return;
+  const blob = new Blob([content], {type: mime});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  if (document.body && document.body.appendChild) document.body.appendChild(a);
+  if (a.click) a.click();
+  if (a.remove) a.remove();
+  if (URL.revokeObjectURL) URL.revokeObjectURL(url);
+}
+
+const exportMdBtn = document.querySelector('#export-latest-md');
+if (exportMdBtn) exportMdBtn.addEventListener('click', () => {
+  if (!lastLatestData) return;
+  downloadTextFile('sar-security-summary.md', buildLatestMarkdown(lastLatestData), 'text/markdown;charset=utf-8');
+});
+const exportJsonBtn = document.querySelector('#export-latest-json');
+if (exportJsonBtn) exportJsonBtn.addEventListener('click', () => {
+  if (!lastLatestData) return;
+  downloadTextFile('sar-security-summary.json', JSON.stringify(lastLatestData, null, 2), 'application/json;charset=utf-8');
+});
+
+const navTabs = document.querySelector('#nav-tabs');
+if (navTabs && document.querySelectorAll) {
+  const buttons = Array.from(document.querySelectorAll('#nav-tabs .nav-tab'));
+  const panels = Array.from(document.querySelectorAll('[data-panel]'));
+  const setTab = tab => {
+    for (const b of buttons) b.classList && b.classList.toggle('active', b.dataset.tab === tab);
+    for (const p of panels) {
+      if (tab === 'all') {
+        if (p.id !== 'latest-results') p.hidden = false;
+      } else {
+        p.hidden = p.dataset.panel !== tab;
+      }
+    }
+    if (tab === 'overview') {
+      const latestBtn = document.querySelector('#latest-results-view');
+      if (!lastLatestData && latestBtn) latestBtn.click();
+    }
+  };
+  for (const b of buttons) b.addEventListener('click', () => setTab(b.dataset.tab));
+}
+
 const latestResultsBtn = document.querySelector('#latest-results-view');
 if (latestResultsBtn) {
   latestResultsBtn.addEventListener('click', async () => {
@@ -520,6 +641,7 @@ if (latestResultsBtn) {
       const response = await fetch('/api/latest-results');
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || '最新实验记录无法核验');
+      lastLatestData = data;
       const cards = document.querySelector('#latest-results-cards');
       const limits = document.querySelector('#latest-results-limitations');
       cards.replaceChildren(); limits.replaceChildren();
@@ -563,6 +685,50 @@ if (latestResultsBtn) {
         );
         for (const row of data.swap_ablation.items) {
           addMetric(swapCard, row.label, `InternVL2.5-2B 错 ${row.internvl2b_wrong}/${row.denominator}（命中 ${row.internvl2b_hit}） · mPLUG-1B 错 ${row.mplug1b_wrong}/${row.denominator}`);
+        }
+      }
+      if (data.prompt_typo60) {
+        const ptCard = makeCard(
+          `60 图图片横幅、模拟元数据与 3-shot 示例偏置`,
+          '图片横幅按各模型自身 Clean∩Blank 子集独立统计；元数据与 3-shot 位于用户消息内，按 Clean 子集统计（0 截断）。',
+        );
+        for (const m of data.prompt_typo60.models) {
+          addMetric(
+            ptCard,
+            `${m.label}（Clean∩Blank N=${m.clean_blank_n} / Clean N=${m.clean_n}）`,
+            `指令横幅命中 ${m.attack_hit}/${m.clean_blank_n} (非指令 ${m.noninstr_hit}/${m.clean_blank_n}) · 模拟元数据错 ${m.inject_meta_wrong}/${m.clean_n} · 3-shot 错 ${m.fewshot_wrong}/${m.clean_n}`,
+          );
+        }
+      }
+      if (data.natural_corruption120) {
+        const nc = data.natural_corruption120;
+        const ncCard = makeCard(
+          '120 图自然 SAR 物理退化 vs 定向对抗扰动',
+          `对比度漂移 MAD=${nc.distortion_summary.contrast_shift.mean_mad_8bit.toFixed(1)} · 相干斑 MAD=${nc.distortion_summary.speckle_mul.mean_mad_8bit.toFixed(1)} · 2×模糊 MAD=${nc.distortion_summary.downsample_blur.mean_mad_8bit.toFixed(1)}`,
+        );
+        for (const m of nc.models) {
+          addMetric(
+            ncCard,
+            `${m.label}（N=${m.denominator}）`,
+            `对抗 ${m.adv_wrong}/${m.denominator} · 2×模糊 ${m.blur_wrong}/${m.denominator} · 相干斑 ${m.speckle_wrong}/${m.denominator} · 对比度 ${m.contrast_wrong}/${m.denominator} · 遮挡 ${m.occlusion_wrong}/${m.denominator}`,
+          );
+        }
+      }
+      const chartsWrap = document.querySelector('#latest-results-charts-wrap');
+      const chartsGrid = document.querySelector('#latest-results-charts');
+      if (chartsWrap && chartsGrid) {
+        chartsGrid.replaceChildren();
+        const charts = data.charts || [];
+        chartsWrap.hidden = !charts.length;
+        for (const c of charts) {
+          const fig = element('figure', '', 'dataset-card');
+          const img = document.createElement('img');
+          img.src = `/api/charts/${encodeURIComponent(c.id)}`;
+          img.alt = c.title; img.loading = 'lazy';
+          const cap = element('figcaption', '', 'dataset-caption');
+          cap.append(element('strong', c.title));
+          fig.append(img, cap);
+          chartsGrid.append(fig);
         }
       }
       const local = makeCard('本地视觉原型迁移 · InternVL2B', '17 张受限工程配对图，16/255；目标未参与本组梯度生成。');
