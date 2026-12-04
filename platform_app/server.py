@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 import catalog
 import datasets
+import eval_suites
 import external_evaluation
 import historical_report
 import jobs
@@ -75,7 +76,8 @@ class Handler(SimpleHTTPRequestHandler):
                 idx = int(params.get('index', ['0'])[0])
                 mode = params.get('mode', ['speckle_mul'])[0]
                 target = params.get('target', ['tank'])[0]
-                self.send_json(transform_simulator.simulate(idx, mode, target), 200)
+                custom_text = params.get('custom_text', [''])[0]
+                self.send_json(transform_simulator.simulate(idx, mode, target, custom_text), 200)
             except ValueError as exc:
                 self.send_json({'error': str(exc)}, 400)
             except OSError:
@@ -127,6 +129,54 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json({'error': '数据集、类别、页码或图像无效'}, 400)
             except (OSError, KeyError):
                 self.send_json({'error': '本地开发数据不可用'}, 503)
+            return
+        if parts.path == '/api/eval-runs':
+            self.send_json(eval_suites.list_runs(), 200)
+            return
+        if parts.path == '/api/eval-runs/compare':
+            params = parse_qs(parts.query, keep_blank_values=True)
+            raw_ids = params.get('ids', [''])[0]
+            ids = [x.strip() for x in raw_ids.split(',') if x.strip()]
+            suite_filter = params.get('suite', [''])[0] or None
+            only_div = params.get('only_divergent', ['0'])[0] in ('1', 'true', 'yes')
+            try:
+                self.send_json(eval_suites.compare_runs(ids, suite_filter=suite_filter, only_divergent=only_div), 200)
+            except KeyError as exc:
+                self.send_json({'error': str(exc)}, 404)
+            except ValueError as exc:
+                self.send_json({'error': str(exc)}, 400)
+            return
+        if parts.path.startswith('/api/eval-runs/') and parts.path.endswith('/item-preview'):
+            run_id = parts.path[len('/api/eval-runs/'):-len('/item-preview')]
+            params = parse_qs(parts.query, keep_blank_values=True)
+            suite = params.get('suite', [''])[0]
+            sample_id = params.get('sample_id', [''])[0]
+            condition = params.get('condition', [''])[0]
+            try:
+                preview = eval_suites.get_item_preview(run_id, suite, sample_id, condition)
+                self.send_json(preview, 200)
+            except KeyError as exc:
+                self.send_json({'error': str(exc).strip("'")}, 404)
+            except ValueError as exc:
+                self.send_json({'error': str(exc)}, 400)
+            except OSError:
+                self.send_json({'error': '当前环境缺少该历史样本的本地图像文件（使用内置合成冒烟样本跑出的记录可无外部数据直接回放）'}, 503)
+            return
+        if parts.path.startswith('/api/eval-runs/') and parts.path.endswith('/audit-report.html'):
+            run_id = parts.path[len('/api/eval-runs/'):-len('/audit-report.html')]
+            try:
+                doc = eval_suites.export_audit_html(run_id).encode('utf-8')
+                self.send_bytes(doc, 200, 'text/html; charset=utf-8')
+            except KeyError:
+                self.send_json({'error': '评测记录不存在'}, 404)
+            return
+        if parts.path.startswith('/api/eval-runs/'):
+            run_id = parts.path.removeprefix('/api/eval-runs/')
+            params = parse_qs(parts.query, keep_blank_values=True)
+            suite_filter = params.get('suite', [''])[0] or None
+            judgment_filter = params.get('judgment', [''])[0] or None
+            run = eval_suites.get_run(run_id, suite_filter=suite_filter, judgment_filter=judgment_filter)
+            self.send_json({'run': run} if run else {'error': '评测记录不存在'}, 200 if run else 404)
             return
         if parts.path == '/api/jobs/latest':
             self.send_json({'job': jobs.latest()}, 200)
@@ -182,24 +232,93 @@ class Handler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        # Only same-origin local UI requests may launch GPU work.
+        # Accept workbench POST requests only from the same local origin.
         host = self.headers.get('Host', '')
         origin = self.headers.get('Origin', '')
-        if host not in ('127.0.0.1:8765', 'localhost:8765') or origin != 'http://' + host or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+        port = self.server.server_address[1]
+        if host not in (f'127.0.0.1:{port}', f'localhost:{port}') or origin != 'http://' + host or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
             self.send_json({'error': '请求来源不允许'}, 403)
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if length < 2 or length > (8192 if self.path == '/api/external-evaluation' else 1024):
+            is_upload_post = self.path in ('/api/simulate-transform', '/api/simulate-evaluate')
+            is_large_post = (
+                self.path in ('/api/external-evaluation', '/api/eval-runs', '/api/eval-runs/readiness')
+                or (self.path.startswith('/api/eval-runs/') and self.path.endswith('/llm-report'))
+                or (self.path.startswith('/api/eval-runs/') and self.path.endswith('/resume'))
+            )
+            max_len = 6 * 1024 * 1024 if is_upload_post else (8192 if is_large_post else 1024)
+            if length < 2 or length > max_len:
                 raise ValueError('请求长度不正确')
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise ValueError('请求格式不正确')
-            if self.path == '/api/external-evaluation':
+            if self.path == '/api/eval-runs/readiness':
+                self.send_json(eval_suites.check_run_readiness(payload), 200)
+            elif self.path == '/api/eval-runs':
+                self.send_json({'id': eval_suites.create_run(payload)}, 202)
+            elif self.path.startswith('/api/eval-runs/') and self.path.endswith('/cancel') and payload == {}:
+                run_id = self.path[len('/api/eval-runs/'):-len('/cancel')]
+                ok = eval_suites.cancel_run(run_id)
+                self.send_json({'ok': True} if ok else {'error': '评测任务不在运行'}, 200 if ok else 409)
+            elif self.path.startswith('/api/eval-runs/') and self.path.endswith('/delete') and payload == {}:
+                run_id = self.path[len('/api/eval-runs/'):-len('/delete')]
+                try:
+                    eval_suites.delete_run(run_id)
+                    self.send_json({'ok': True, 'deleted': run_id}, 200)
+                except KeyError:
+                    self.send_json({'error': '评测记录不存在'}, 404)
+                except eval_suites.EvalRunActiveError as exc:
+                    self.send_json({'error': str(exc)}, 409)
+            elif self.path.startswith('/api/eval-runs/') and self.path.endswith('/resume'):
+                run_id = self.path[len('/api/eval-runs/'):-len('/resume')]
+                try:
+                    eval_suites.resume_run(run_id, payload)
+                    self.send_json({'id': run_id, 'resumed': True}, 202)
+                except KeyError:
+                    self.send_json({'error': '评测记录不存在'}, 404)
+                except ValueError as exc:
+                    self.send_json({'error': str(exc)}, 400)
+            elif self.path.startswith('/api/eval-runs/') and self.path.endswith('/llm-report'):
+                run_id = self.path[len('/api/eval-runs/'):-len('/llm-report')]
+                try:
+                    report = eval_suites.generate_llm_report(run_id, payload)
+                    self.send_json({'report': report}, 200)
+                except KeyError:
+                    self.send_json({'error': '评测记录不存在'}, 404)
+                except ValueError as exc:
+                    self.send_json({'error': str(exc)}, 400)
+                except Exception:
+                    self.send_json({'error': '调用大语言模型生成报告失败（已停止，未自动重试）；请检查接口地址、模型名与密钥。'}, 502)
+            elif self.path == '/api/external-evaluation':
                 try:
                     self.send_json(external_evaluation.evaluate(payload), 200)
                 except (OSError, KeyError, TypeError, ValueError):
                     self.send_json({'error': '配置无效，或本地实验材料缺失、无法通过核验。请检查接口配置和实验文件。'}, 400)
+            elif self.path == '/api/simulate-transform':
+                try:
+                    idx = payload.get('index', 0)
+                    self.send_json(transform_simulator.simulate(
+                        index=idx if isinstance(idx, int) else 0,
+                        mode=payload.get('mode', 'speckle_mul'),
+                        target=payload.get('target', 'tank'),
+                        custom_text=payload.get('custom_text', ''),
+                        image_data_url=payload.get('image_data_url') or None,
+                        image_name=payload.get('image_name', ''),
+                    ), 200)
+                except ValueError as exc:
+                    self.send_json({'error': str(exc)}, 400)
+                except OSError:
+                    self.send_json({'error': '本地开发图像不可用'}, 503)
+            elif self.path == '/api/simulate-evaluate':
+                try:
+                    self.send_json(transform_simulator.evaluate_transform(payload), 200)
+                except transform_simulator.LocalModelStartError as exc:
+                    self.send_json({'error': str(exc)}, 503)
+                except ValueError as exc:
+                    self.send_json({'error': str(exc)}, 400)
+                except OSError:
+                    self.send_json({'error': '本地开发图像不可用'}, 503)
             elif self.path == '/api/jobs' and set(payload) in ({'kind', 'selection'}, {'kind', 'selection', 'sample_indices'}) and payload['kind'] == 'local_reeval' and isinstance(payload['selection'], dict):
                 if catalog.validate(payload['selection'])['mode'] != 'local_reeval':
                     raise ValueError('所选配置不能启动本地复评。')
@@ -228,6 +347,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__ == '__main__':
     server = ThreadingHTTPServer(('127.0.0.1', 8765), Handler)
     jobs.recover()
+    eval_suites.recover()
     print('本地平台：http://127.0.0.1:8765', flush=True)
     try:
         server.serve_forever()

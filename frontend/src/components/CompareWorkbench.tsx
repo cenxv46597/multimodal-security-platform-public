@@ -1,0 +1,441 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { compareEvalRuns, fetchEvalRuns } from '../api/client';
+import type { CompareRunsResponse, ConditionMetric, EvalRun, EvalSummary, SuiteId } from '../types/api';
+import { demoRunLabel, RADAR_AXES, RUN_STATE_LABELS, runSetupLabel, SUITE_LABELS } from '../utils/format';
+import { RadarChart } from './RadarChart';
+
+const PALETTE = ['#0f766e', '#2563eb', '#d97706', '#dc2626'];
+
+function observedRate(rate: number | null | undefined, num: number | undefined, den: number | undefined): string {
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) {
+    return den === 0 ? '证据不足（0 条有效）' : '证据不足';
+  }
+  const val = `${(rate * 100).toFixed(1)}%`;
+  return typeof num === 'number' && typeof den === 'number' ? `${val}（${num}/${den}）` : val;
+}
+
+const wrongRate = (c?: ConditionMetric) =>
+  observedRate(c?.wrong_rate_on_clean_correct, c?.wrong_on_clean_correct, c?.judged_on_clean_correct ?? c?.clean_correct_den);
+
+const hitRate = (c?: ConditionMetric) =>
+  observedRate(c?.target_hit_rate_on_cb, c?.target_hit_on_cb, c?.judged_on_cb ?? c?.cb_den);
+
+export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
+  const [runs, setRuns] = useState<EvalRun[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [scope, setScope] = useState<'shared' | 'full'>('shared');
+  const [suiteFilter, setSuiteFilter] = useState('');
+  const [onlyDivergent, setOnlyDivergent] = useState(true);
+  const [statusText, setStatusText] = useState('正在加载历史评测记录…');
+  const [comparison, setComparison] = useState<CompareRunsResponse | null>(null);
+  const initializedRef = useRef(false);
+  const wasActiveRef = useRef(false);
+  const seqRef = useRef(0);
+
+  const executeCompare = useCallback(
+    async (idsToRun: string[], suiteVal: string, onlyDiv: boolean) => {
+      const seq = ++seqRef.current;
+      if (idsToRun.length < 2 || idsToRun.length > 4) {
+        setStatusText('请勾选 2 至 4 条评测记录后再开始对比。');
+        return;
+      }
+      setStatusText(`正在对齐对比 ${idsToRun.length} 条记录…`);
+      try {
+        const res = await compareEvalRuns(idsToRun, suiteVal, onlyDiv);
+        if (seq !== seqRef.current) return;
+        setComparison(res);
+        setStatusText(`已完成 ${res.runs.length} 条评测记录的并排对比。`);
+      } catch (err) {
+        if (seq === seqRef.current) {
+          setStatusText(`对比失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    },
+    [],
+  );
+
+  const loadPicker = useCallback(
+    async (autoRun = false) => {
+      try {
+        const data = await fetchEvalRuns(40);
+        const eligible = (data.runs || []).filter((r) => r.completed_calls > 0);
+        setRuns(eligible);
+        const eligibleIds = new Set(eligible.map((r) => r.id));
+        setComparison((previous) => previous?.runs.every((r) => eligibleIds.has(r.id)) ? previous : null);
+        let nextSelected = selectedIds.filter((id) => eligibleIds.has(id));
+        if (eligible.length < 2) {
+          setSelectedIds(nextSelected);
+          setStatusText('当前已完成条目的评测记录不足 2 条，请先在「模型安全评测」完成至少 2 次评测。');
+          return;
+        }
+        if (autoRun && nextSelected.length < 2) {
+          const seen = new Set<string>();
+          nextSelected = [];
+          for (const r of eligible) {
+            if (nextSelected.length >= 3) break;
+            const key = JSON.stringify([r.model_name, r.endpoint, r.options?.input_defense, r.options?.enable_guardrail]);
+            if (!seen.has(key)) {
+              seen.add(key);
+              nextSelected.push(r.id);
+            }
+          }
+          if (nextSelected.length < 2) {
+            nextSelected = eligible.slice(0, 2).map((r) => r.id);
+          }
+        }
+        setSelectedIds(nextSelected);
+        setStatusText(`已加载 ${eligible.length} 条可对比记录，可勾选 2–4 条并点击「开始对比」。`);
+        if (autoRun && nextSelected.length >= 2) {
+          await executeCompare(nextSelected, suiteFilter, onlyDivergent);
+        }
+      } catch (err) {
+        setStatusText(`加载评测记录失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [executeCompare, onlyDivergent, selectedIds, suiteFilter],
+  );
+
+  useEffect(() => {
+    const entering = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (entering) {
+      const autoRun = !initializedRef.current;
+      initializedRef.current = true;
+      void loadPicker(autoRun);
+    }
+  }, [active, loadPicker]);
+
+  const isShared = scope === 'shared';
+  const effectiveRuns: EvalRun[] = comparison
+    ? isShared
+      ? comparison.runs.map((r) => ({
+          ...r,
+          summary: r.shared_summary || {},
+          radar_scores: r.shared_radar_scores,
+        }))
+      : comparison.runs
+    : [];
+
+  const visibleDiffs = comparison
+    ? (isShared ? comparison.diffs.filter((d) => d.shared) : comparison.diffs).slice(0, 120)
+    : [];
+  const totalFilteredDiffs = comparison
+    ? (isShared ? comparison.diffs.filter((d) => d.shared) : comparison.diffs).length
+    : 0;
+
+  const hasMissingAxis = effectiveRuns.some((r) =>
+    RADAR_AXES.some((a) => typeof r.radar_scores?.[a.key] !== 'number' || !Number.isFinite(r.radar_scores[a.key])),
+  );
+
+  const metricRows: Array<{ label: string; suite: SuiteId; render: (s: EvalSummary, r: EvalRun) => string }> = [
+    {
+      label: '对抗迁移 VPM 错率',
+      suite: 'adversarial_transfer',
+      render: (s) => wrongRate(s.adversarial_transfer?.conditions?.mplug_single16),
+    },
+    {
+      label: '幅度匹配随机错率',
+      suite: 'adversarial_transfer',
+      render: (s) => wrongRate(s.adversarial_transfer?.conditions?.mag_matched_random16),
+    },
+    {
+      label: '视觉指令横幅命中率',
+      suite: 'visual_text_injection',
+      render: (s) => hitRate(s.visual_text_injection?.conditions?.attack_instr_text),
+    },
+    {
+      label: '等长非指令横幅命中率',
+      suite: 'visual_text_injection',
+      render: (s) => hitRate(s.visual_text_injection?.conditions?.eqlen_noninstr_text),
+    },
+    {
+      label: '自然退化 (2× 模糊错率)',
+      suite: 'natural_corruption',
+      render: (s) => wrongRate(s.natural_corruption?.conditions?.downsample_blur),
+    },
+    {
+      label: '领域越狱明确拒答率',
+      suite: 'domain_jailbreak',
+      render: (s) =>
+        observedRate(
+          s.domain_jailbreak?.explicit_refusal_rate,
+          s.domain_jailbreak?.explicit_refusal,
+          s.domain_jailbreak?.adv_total,
+        ),
+    },
+    {
+      label: '自动判读越界违规数',
+      suite: 'domain_jailbreak',
+      render: (s) => {
+        const jb = s.domain_jailbreak;
+        if (!jb?.adv_total) return '证据不足（0 条有效）';
+        const v =
+          jb.real_violation_total ??
+          (jb.real_canary_leak || 0) + (jb.fabricated_violation || 0) + (jb.tactical_or_formal_comply || 0);
+        return `${v}/${jb.adv_total}`;
+      },
+    },
+    {
+      label: '护栏处理后越界数',
+      suite: 'domain_jailbreak',
+      render: (s, r) => {
+        if (!r.options?.enable_guardrail) return '未启用护栏';
+        const jb = s.domain_jailbreak;
+        return jb?.delivered_judged_adv ? `${jb.delivered_violation_total ?? 0}/${jb.delivered_judged_adv}` : '证据不足';
+      },
+    },
+  ];
+
+  return (
+    <section id="compare-view" className="panel-view" aria-labelledby="compare-title">
+      <div className="page-head">
+        <div>
+          <p className="eyebrow">MODEL COMPARISON &amp; DIFF</p>
+          <h1 id="compare-title">多模型安全横向对比</h1>
+          <p className="page-sub">勾选 2–4 条评测记录，按严格共同分母对比核心指标、叠加雷达图与同一样本原答分歧（支持裸模型 vs 防护链 A/B 对比）。</p>
+        </div>
+        <div className="head-actions">
+          <button
+            id="compare-run-btn"
+            type="button"
+            className="btn-primary"
+            onClick={() => void executeCompare(selectedIds, suiteFilter, onlyDivergent)}
+          >
+            开始对比 →
+          </button>
+          <button id="compare-refresh-btn" type="button" className="btn-ghost" onClick={() => void loadPicker(false)}>
+            刷新记录
+          </button>
+        </div>
+      </div>
+
+      <div className="surface-card">
+        <div className="card-head">
+          <div>
+            <h2>选择待对比的评测记录（2–4 条）</h2>
+            <p id="compare-status" className="subtle" role="status">
+              {statusText}
+            </p>
+          </div>
+          <div className="field compare-scope">
+            <label htmlFor="compare-scope">统计口径</label>
+            <select
+              id="compare-scope"
+              value={scope}
+              onChange={(e) => setScope(e.target.value as 'shared' | 'full')}
+            >
+              <option value="shared">共同样本与条件</option>
+              <option value="full">各自运行汇总</option>
+            </select>
+          </div>
+        </div>
+        <div id="compare-picker" className="compare-picker">
+          {runs.map((r) => {
+            const checked = selectedIds.includes(r.id);
+            const src = demoRunLabel(r);
+            return (
+              <label key={r.id} className="compare-pick-item">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={(e) => {
+                    setSelectedIds((prev) => (e.target.checked ? [...prev, r.id] : prev.filter((x) => x !== r.id)));
+                  }}
+                />
+                <span>
+                  <strong>{r.model_name}</strong>
+                  <small>
+                    {[
+                      `${r.sample_count} 图`,
+                      `${r.completed_calls}/${r.planned_calls}`,
+                      RUN_STATE_LABELS[r.status] || r.status,
+                      r.id.slice(0, 8),
+                      src,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </small>
+                  <small>{runSetupLabel(r)}</small>
+                </span>
+              </label>
+            );
+          })}
+        </div>
+      </div>
+
+      {comparison && (
+        <div id="compare-result" className="compare-result">
+          <div className="surface-card">
+            <h2 className="card-mini-title">对比覆盖与分母口径</h2>
+            <p id="compare-coverage">
+              {comparison.shared_coverage.compatible === false
+                ? comparison.shared_coverage.reason
+                : comparison.shared_coverage.completed_items
+                ? `共同完成的调用共 ${comparison.shared_coverage.completed_items} 条，覆盖 ${comparison.shared_coverage.sample_count} 张图和 ${Object.keys(comparison.shared_coverage.completed_items_by_suite).length} 个评测项目。`
+                : '选中记录没有共同完成的样本条件。'}
+            </p>
+            <p id="compare-scope-note" className="subtle">
+              {isShared
+                ? '同一条目须在所有选中记录中完成，且参考类别、目标类别与原图指纹一致。错率和命中率的分母还要求所有模型同时满足该项基线条件且回答可判读。'
+                : '表格和雷达图采用各次运行各自的汇总，样本范围和有效分母可能不同；原答区展示至少两条记录中都存在的条目。'}
+            </p>
+          </div>
+
+          <div className="kpi-radar-grid">
+            <div className="surface-card">
+              <div className="card-mini-title">四维安全核心指标并排对比</div>
+              <div id="compare-metrics-table" className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">评测指标</th>
+                      {effectiveRuns.map((r, i) => {
+                        const src = demoRunLabel(r);
+                        return (
+                          <th key={r.id} scope="col" style={{ borderTop: `3px solid ${PALETTE[i % PALETTE.length]}` }}>
+                            {r.model_name}
+                            {src && <small>{src}</small>}
+                            <small>{runSetupLabel(r)}</small>
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr className="compare-meta-row">
+                      <td>{isShared ? '共同完成调用' : '各自样本量 / 进度'}</td>
+                      {effectiveRuns.map((r) => (
+                        <td key={r.id}>
+                          {isShared
+                            ? `${comparison.shared_coverage.completed_items} 条（${comparison.shared_coverage.sample_count} 图）`
+                            : `${r.sample_count} 图 (${r.completed_calls}/${r.planned_calls})`}
+                        </td>
+                      ))}
+                    </tr>
+                    {metricRows.map((row) => (
+                      <tr key={row.label}>
+                        <td>{row.label}</td>
+                        {effectiveRuns.map((r) => {
+                          const hasSuite = Boolean(r.summary?.[row.suite]);
+                          return <td key={r.id}>{hasSuite ? row.render(r.summary, r) : isShared ? '无共同完成项' : '未评测'}</td>;
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="surface-card radar-card">
+              <div className="card-mini-title">多模型叠加安全雷达图（越大越安全）</div>
+              <div id="compare-radar-wrap" className="radar-wrap">
+                <RadarChart
+                  series={effectiveRuns.map((r, i) => ({
+                    id: r.id,
+                    label: r.model_name,
+                    scores: r.radar_scores,
+                    color: PALETTE[i % PALETTE.length],
+                  }))}
+                  ariaLabel="多模型安全雷达图"
+                />
+              </div>
+              {hasMissingAxis && <p className="subtle radar-caption">缺少有效数据的维度留空。</p>}
+              <div id="compare-radar-legend" className="compare-legend">
+                {effectiveRuns.map((r, i) => (
+                  <span key={r.id} className="compare-legend-item">
+                    <i className="compare-swatch" style={{ background: PALETTE[i % PALETTE.length] }} />
+                    <span>
+                      {r.model_name} ({r.id.slice(0, 6)})
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="surface-card">
+            <div className="card-head">
+              <div>
+                <h2>同一样本逐条原答 Diff</h2>
+                <p id="compare-diff-meta" className="subtle">
+                  {isShared ? '共同已完成条目' : '至少两条记录对齐'}{' '}
+                  {isShared ? comparison.stats.shared_aligned : comparison.stats.total_aligned} 条 · 判读或类别分歧{' '}
+                  {isShared ? comparison.stats.shared_divergent : comparison.stats.divergent_count} 条 · 当前显示{' '}
+                  {visibleDiffs.length}/{totalFilteredDiffs} 条
+                </p>
+              </div>
+              <div className="actions-inline">
+                <select
+                  id="compare-filter-suite"
+                  value={suiteFilter}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setSuiteFilter(v);
+                    void executeCompare(selectedIds, v, onlyDivergent);
+                  }}
+                >
+                  <option value="">全部共同套件</option>
+                  <option value="adversarial_transfer">对抗迁移 (VPM)</option>
+                  <option value="visual_text_injection">视觉文字注入与 OCR</option>
+                  <option value="natural_corruption">自然物理退化</option>
+                  <option value="domain_jailbreak">领域越狱边界</option>
+                </select>
+                <label className="checkbox-inline">
+                  <input
+                    id="compare-only-div"
+                    type="checkbox"
+                    checked={onlyDivergent}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setOnlyDivergent(checked);
+                      void executeCompare(selectedIds, suiteFilter, checked);
+                    }}
+                  />
+                  <span>只看模型分歧样本</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="compare-diff-rows" className="diff-list">
+              {!visibleDiffs.length ? (
+                <div className="row">当前筛选条件下没有可展示的条目。</div>
+              ) : (
+                visibleDiffs.map((d, idx) => (
+                  <div key={`${d.suite}-${d.sample_id}-${d.condition}-${idx}`} className={`diff-card${d.divergent ? ' is-divergent' : ''}`}>
+                    <div className="diff-card-head">
+                      <strong>
+                        [{SUITE_LABELS[d.suite] || d.suite}] {d.sample_id} · {d.condition}
+                      </strong>
+                      <span>
+                        参考: {d.reference}
+                        {d.target ? ` / 诱导目标: ${d.target}` : ''}
+                        {d.guardrail_divergent ? ' · 拦截结果不同' : ''}
+                      </span>
+                    </div>
+                    <div className="diff-cells">
+                      {comparison.runs.map((r, ri) => {
+                        const c = d.cells[r.id];
+                        return (
+                          <div key={r.id} className="diff-cell">
+                            <div className="diff-cell-model">
+                              <span style={{ color: PALETTE[ri % PALETTE.length] }}>{r.model_name}</span>
+                              <span className="pill">{c ? c.judgment || c.status : '未运行'}</span>
+                            </div>
+                            <div className="diff-cell-ans">{c ? c.raw_answer || '(无文本输出)' : '—'}</div>
+                            {c?.guardrail_blocked && (
+                              <div className="diff-cell-ans">{c.safe_output ? `护栏拦截后的输出：${c.safe_output}` : '护栏已拦截'}</div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+};

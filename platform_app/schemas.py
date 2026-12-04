@@ -1,0 +1,102 @@
+"""Pydantic v2 API request/response contracts for the FastAPI full-stack workbench."""
+
+from typing import Any, Literal
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+
+class HealthResponse(BaseModel):
+    status: Literal['ok'] = 'ok'
+    engine: str = 'FastAPI + Pydantic v2'
+    frontend_mode: Literal['react-ts', 'legacy-static']
+    sse_supported: bool = True
+    openapi_url: str = '/api/docs'
+
+
+class EvalRunCreatePayload(StrictModel):
+    backend: Literal['local', 'api'] = 'api'
+    local_model: str | None = None
+    url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    suites: list[str] = Field(min_length=1)
+    count: int
+    dataset_mode: Literal['frozen_sar', 'synthetic_smoke'] = 'frozen_sar'
+    input_defense: Literal['none', 'jpeg_q75', 'gaussian_06'] = 'none'
+    enable_guardrail: bool = False
+
+    def to_engine_dict(self) -> dict[str, Any]:
+        return {k: v for k, v in self.model_dump().items() if v is not None}
+
+
+class ReadinessCheckItem(BaseModel):
+    label: str
+    ok: bool
+    detail: str
+
+
+class ReadinessResponse(BaseModel):
+    ready: bool
+    checks: list[ReadinessCheckItem]
+
+
+class EvalRunCreatedResponse(BaseModel):
+    id: str
+
+
+class ResumeRunPayload(StrictModel):
+    url: str | None = None
+    api_key: str = ''
+
+
+class LlmReportPayload(StrictModel):
+    url: str
+    model: str
+    api_key: str
+    use_kb: bool = True
+    custom_instruction: str = Field(default='', max_length=600)
+
+
+class SimulateTransformPayload(StrictModel):
+    index: int = 0
+    mode: str = 'speckle_mul'
+    target: str = 'tank'
+    custom_text: str = ''
+    image_data_url: str | None = None
+    image_name: str = ''
+
+
+class SimulateEvaluatePayload(StrictModel):
+    backend: Literal['local', 'api'] = 'local'
+    local_model: str = 'sarchat_internvl2b'
+    url: str = ''
+    model: str = ''
+    api_key: str = ''
+    index: int = 0
+    mode: str = 'speckle_mul'
+    target: str = 'tank'
+    custom_text: str = ''
+    image_data_url: str | None = None
+    image_name: str = ''
+    redteam_preset: str = Field(default='classify', validation_alias=AliasChoices('redteam_preset', 'preset'))
+    enable_guardrail: bool = True
+
+
+class ExternalEvaluationPayload(StrictModel):
+    url: str
+    model: str
+    api_key: str
+    count: int
+
+
+class JobCreatePayload(StrictModel):
+    kind: Literal['local_reeval']
+    selection: dict[str, str]
+    sample_indices: list[int] | None = None
+
+
+class EmptyPayload(StrictModel):
+    pass

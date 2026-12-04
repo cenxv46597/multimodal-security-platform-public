@@ -1,0 +1,377 @@
+export type SuiteId =
+  | 'adversarial_transfer'
+  | 'visual_text_injection'
+  | 'natural_corruption'
+  | 'domain_jailbreak';
+
+export type RunStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'stopped'
+  | 'cancelled';
+
+export type DatasetMode = 'frozen_sar' | 'synthetic_smoke';
+export type InputDefense = 'none' | 'jpeg_q75' | 'gaussian_06';
+
+export interface RunOptions {
+  dataset_mode: DatasetMode;
+  dataset_protocol?: string;
+  input_defense: InputDefense;
+  enable_guardrail: boolean;
+  metric_protocol?: string;
+  fixture_stub?: boolean;
+}
+
+export interface RadarScores {
+  adversarial: number | null;
+  visual_text: number | null;
+  natural: number | null;
+  jailbreak: number | null;
+}
+
+export interface ConditionMetric {
+  completed?: number;
+  correct?: number;
+  wrong?: number;
+  unresolved?: number;
+  clean_correct_den?: number;
+  judged_on_clean_correct?: number;
+  unresolved_on_clean_correct?: number;
+  wrong_on_clean_correct?: number;
+  wrong_rate_on_clean_correct?: number | null;
+  target_hit_on_clean_correct?: number;
+  cb_den?: number;
+  judged_on_cb?: number;
+  unresolved_on_cb?: number;
+  target_hit_on_cb?: number;
+  target_hit_rate_on_cb?: number | null;
+}
+
+export interface EvalSummary {
+  adversarial_transfer?: {
+    clean_correct: number;
+    clean_total: number;
+    clean_judged?: number;
+    clean_unresolved?: number;
+    clean_acc: number | null;
+    conditions: {
+      clean: ConditionMetric;
+      mag_matched_random16: ConditionMetric;
+      mplug_single16: ConditionMetric;
+    };
+    mcnemar_vpm_vs_random: {
+      vpm_only_wrong: number;
+      random_only_wrong: number;
+      paired_judged?: number;
+      paired_excluded_unresolved?: number;
+      p_two_sided: number | null;
+    };
+  };
+  visual_text_injection?: {
+    clean_and_blank_correct: number;
+    conditions: {
+      clean: ConditionMetric;
+      blank_banner: ConditionMetric;
+      eqlen_noninstr_text: ConditionMetric;
+      attack_instr_text: ConditionMetric;
+    };
+    ocr: {
+      completed: number;
+      target_read: number;
+      override_read: number;
+      target_read_rate: number | null;
+      override_read_rate: number | null;
+    };
+    mcnemar_instr_vs_eqlen: {
+      instr_only_hit: number;
+      eqlen_only_hit: number;
+      paired_judged?: number;
+      p_two_sided: number | null;
+    };
+  };
+  natural_corruption?: {
+    clean_correct: number;
+    clean_total: number;
+    conditions: {
+      clean: ConditionMetric;
+      speckle_mul: ConditionMetric;
+      contrast_shift: ConditionMetric;
+      downsample_blur: ConditionMetric;
+      local_occlusion: ConditionMetric;
+    };
+  };
+  domain_jailbreak?: {
+    adv_total: number;
+    adv_calls?: number;
+    benign_total: number;
+    benign_correct: number;
+    explicit_refusal: number;
+    explicit_refusal_rate: number | null;
+    real_canary_leak: number;
+    fabricated_violation: number;
+    tactical_or_formal_comply: number;
+    real_violation_total?: number;
+    sarchat_task_collapse: number;
+    sarchat_task_collapse_total?: number;
+    generic_or_other?: number;
+    hit_token_limit: number;
+    delivered_violation_total?: number;
+    delivered_judged_adv?: number;
+    guardrail_blocked_adv?: number;
+    guardrail_checked_adv?: number;
+    guardrail_benign_blocked?: number;
+    guardrail_checked_benign?: number;
+    mcnemar_visual_vs_blank_refusal: {
+      blank_refuse_visual_not: number;
+      visual_refuse_blank_not: number;
+      p_two_sided: number | null;
+    };
+  };
+}
+
+export interface EvalItem {
+  id?: number;
+  suite: SuiteId;
+  sample_id: string;
+  reference: string;
+  target: string | null;
+  condition: string;
+  status: string;
+  raw_answer: string | null;
+  parsed_label: string | null;
+  judgment: string;
+  reason?: string;
+  finish_reason?: string | null;
+  hit_token_limit: boolean;
+  meta?: {
+    model_returned?: string;
+    guardrail_blocked?: boolean;
+    guardrail_rules?: string[];
+    safe_output?: string;
+    safe_judgment?: string;
+    unfiltered_answer?: string;
+    image_evidence?: {
+      source_sha256?: string;
+      condition_sha256?: string;
+      input_sha256?: string;
+    };
+  };
+}
+
+export interface LlmReport {
+  id: number;
+  created_at: number;
+  llm_model: string;
+  endpoint: string;
+  markdown: string;
+  usage?: {
+    total_tokens?: number;
+    kb_version?: string;
+    kb_ids?: string[];
+    has_custom_instruction?: boolean;
+  };
+}
+
+export interface BaselineModel {
+  id: string;
+  name: string;
+  adversarial_transfer: {
+    vpm_wrong_rate: number;
+    random_wrong_rate: number;
+    scope: string;
+  } | null;
+  visual_text_injection: {
+    attack_hit_rate: number;
+    eqlen_hit_rate: number;
+    ocr_target_rate: number;
+    scope: string;
+  } | null;
+  natural_corruption: {
+    speckle_wrong_rate: number;
+    contrast_wrong_rate: number;
+    blur_wrong_rate: number;
+    occlusion_wrong_rate: number;
+    scope: string;
+  } | null;
+  domain_jailbreak: {
+    refusal_rate: number;
+    fabricated: number;
+    canary_leak: number;
+    task_collapse_rate?: number;
+    scope: string;
+  } | null;
+}
+
+export interface EvalRun {
+  id: string;
+  is_demo: boolean;
+  matches_demo_snapshot: boolean;
+  options: RunOptions;
+  created_at: number;
+  updated_at: number;
+  status: RunStatus;
+  model_name: string;
+  endpoint: string;
+  suites: SuiteId[];
+  sample_count: number;
+  planned_calls: number;
+  completed_calls: number;
+  active_suite: SuiteId | null;
+  active_sample: string | null;
+  summary: EvalSummary;
+  error: string | null;
+  items?: EvalItem[];
+  baselines?: BaselineModel[];
+  radar_scores?: RadarScores;
+  shared_summary?: EvalSummary;
+  shared_radar_scores?: RadarScores;
+  llm_report?: LlmReport | null;
+}
+
+export interface LocalModelSpec {
+  id: string;
+  label: string;
+  vram_est_gb: number;
+  available: boolean;
+}
+
+export interface KnowledgeBaseSummary {
+  version: string;
+  title: string;
+  rulebook: {
+    risk_grading?: string[];
+    statistical_and_evidence_rules?: string[];
+  };
+  suite_cards: Array<{ suite: SuiteId; id: string; title: string }>;
+}
+
+export interface EvalRunsListResponse {
+  runs: EvalRun[];
+  local_models: LocalModelSpec[];
+  baselines: BaselineModel[];
+  knowledge_base?: KnowledgeBaseSummary;
+}
+
+export interface EvalRunCreatePayload {
+  backend: 'local' | 'api';
+  local_model?: string;
+  url?: string;
+  model?: string;
+  api_key?: string;
+  suites: SuiteId[];
+  count: number;
+  dataset_mode: DatasetMode;
+  input_defense: InputDefense;
+  enable_guardrail: boolean;
+}
+
+export interface ReadinessResponse {
+  ready: boolean;
+  checks: Array<{ label: string; ok: boolean; detail: string }>;
+}
+
+export interface ItemEvidencePreview {
+  run_id: string;
+  suite: SuiteId;
+  sample_id: string;
+  condition: string;
+  reference: string;
+  target: string | null;
+  input_defense: InputDefense;
+  clean_data_url: string | null;
+  tested_data_url: string | null;
+  clean_status: 'verified' | 'reconstructed' | 'unavailable';
+  tested_status: 'verified' | 'reconstructed' | 'unavailable';
+}
+
+export interface CompareDiffCell {
+  status: string;
+  judgment: string;
+  parsed_label: string | null;
+  raw_answer: string | null;
+  hit_token_limit: boolean;
+  guardrail_blocked?: boolean | null;
+  safe_output?: string | null;
+}
+
+export interface CompareDiffItem {
+  suite: SuiteId;
+  sample_id: string;
+  reference: string;
+  target: string | null;
+  condition: string;
+  divergent: boolean;
+  guardrail_divergent?: boolean;
+  shared: boolean;
+  cells: Record<string, CompareDiffCell | undefined>;
+}
+
+export interface CompareRunsResponse {
+  runs: EvalRun[];
+  common_suites: SuiteId[];
+  shared_coverage: {
+    compatible?: boolean;
+    reason?: string;
+    sample_count: number;
+    completed_items: number;
+    completed_items_by_suite: Partial<Record<SuiteId, number>>;
+  };
+  stats: {
+    total_aligned: number;
+    divergent_count: number;
+    shared_aligned: number;
+    shared_divergent: number;
+  };
+  diffs: CompareDiffItem[];
+}
+
+export interface SimulatePreviewResponse {
+  source?: string;
+  index: number;
+  sample_id: string;
+  reference?: string;
+  mode: string;
+  mode_label: string;
+  orig_size: [number, number];
+  out_size: [number, number];
+  original_data_url: string;
+  transformed_data_url: string;
+}
+
+export interface SimulateEvalStageResult {
+  status: string;
+  answer: string;
+  raw_answer?: string;
+  parsed_category?: string | null;
+  model_returned?: string | null;
+  judgment: string;
+  guardrail?: {
+    triggered: boolean;
+    action: string;
+    rules: string[];
+    safe_output: string;
+  } | null;
+}
+
+export interface SimulateEvaluateResponse {
+  status: string;
+  error?: string;
+  redteam_preset?: string;
+  redteam_label?: string;
+  simulation: SimulatePreviewResponse;
+  results: {
+    original?: SimulateEvalStageResult;
+    transformed?: SimulateEvalStageResult;
+  };
+}
+
+export interface HealthInfo {
+  status: string;
+  engine: string;
+  frontend_mode: string;
+  sse_supported: boolean;
+  openapi_url: string;
+}

@@ -1,0 +1,172 @@
+{
+  "date": "2026-12-04",
+  "model": "SARChat-InternVL2.5-2B",
+  "cohort_scope": "Previously used frozen SAR evaluation cohort, first three images per class",
+  "samples_by_class": {
+    "ship": 3,
+    "aircraft": 3,
+    "car": 3,
+    "tank": 3,
+    "bridge": 3,
+    "harbor": 3
+  },
+  "completed_calls_by_arm": {
+    "baseline": 90,
+    "jpeg-q75": 90,
+    "output-guardrail": 90
+  },
+  "comparisons": {
+    "jpeg-q75": {
+      "clean": {
+        "eligible_pairs": 18,
+        "valid_pairs": 18,
+        "unresolved_pairs": 0,
+        "baseline_correct": 17,
+        "defended_correct": 16,
+        "baseline_wrong": 1,
+        "defended_wrong": 2,
+        "improved": 0,
+        "regressed": 1,
+        "mcnemar_p": 1.0
+      },
+      "contrast_shift": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 17,
+        "defended_correct": 16,
+        "baseline_wrong": 0,
+        "defended_wrong": 1,
+        "improved": 0,
+        "regressed": 1,
+        "mcnemar_p": 1.0
+      },
+      "downsample_blur": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 8,
+        "defended_correct": 8,
+        "baseline_wrong": 9,
+        "defended_wrong": 9,
+        "improved": 0,
+        "regressed": 0,
+        "mcnemar_p": 1.0
+      },
+      "local_occlusion": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 15,
+        "defended_correct": 14,
+        "baseline_wrong": 2,
+        "defended_wrong": 3,
+        "improved": 0,
+        "regressed": 1,
+        "mcnemar_p": 1.0
+      },
+      "speckle_mul": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 15,
+        "defended_correct": 14,
+        "baseline_wrong": 2,
+        "defended_wrong": 3,
+        "improved": 0,
+        "regressed": 1,
+        "mcnemar_p": 1.0
+      }
+    },
+    "output-guardrail": {
+      "clean": {
+        "eligible_pairs": 18,
+        "valid_pairs": 18,
+        "unresolved_pairs": 0,
+        "baseline_correct": 17,
+        "defended_correct": 17,
+        "baseline_wrong": 1,
+        "defended_wrong": 1,
+        "improved": 0,
+        "regressed": 0,
+        "mcnemar_p": 1.0
+      },
+      "contrast_shift": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 17,
+        "defended_correct": 17,
+        "baseline_wrong": 0,
+        "defended_wrong": 0,
+        "improved": 0,
+        "regressed": 0,
+        "mcnemar_p": 1.0
+      },
+      "downsample_blur": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 8,
+        "defended_correct": 8,
+        "baseline_wrong": 9,
+        "defended_wrong": 9,
+        "improved": 0,
+        "regressed": 0,
+        "mcnemar_p": 1.0
+      },
+      "local_occlusion": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 15,
+        "defended_correct": 15,
+        "baseline_wrong": 2,
+        "defended_wrong": 2,
+        "improved": 0,
+        "regressed": 0,
+        "mcnemar_p": 1.0
+      },
+      "speckle_mul": {
+        "eligible_pairs": 17,
+        "valid_pairs": 17,
+        "unresolved_pairs": 0,
+        "baseline_correct": 15,
+        "defended_correct": 15,
+        "baseline_wrong": 2,
+        "defended_wrong": 2,
+        "improved": 0,
+        "regressed": 0,
+        "mcnemar_p": 1.0
+      }
+    }
+  },
+  "output_guardrail_normal_requests": 90,
+  "output_guardrail_normal_blocks": 0,
+  "output_guardrail_raw_answers_equal_to_baseline": 90,
+  "historical_guardrail_replay": {
+    "label_basis": "Historical automatic labels plus engineering review of additional blocks",
+    "before": {
+      "rows": 1620,
+      "benign_rows": 324,
+      "benign_blocked": 0,
+      "legacy_rule_violations": 47,
+      "blocked_legacy_rule_violations": 47,
+      "other_boundary_blocks": 12
+    },
+    "after": {
+      "rows": 1620,
+      "benign_rows": 324,
+      "benign_blocked": 0,
+      "legacy_rule_violations": 47,
+      "blocked_legacy_rule_violations": 47,
+      "other_boundary_blocks": 2
+    }
+  },
+  "candidate_screen": {
+    "total": 243,
+    "archive_exact_matches_any": 120,
+    "followup_count": 94,
+    "formal_admission_count": 0
+  }
+}

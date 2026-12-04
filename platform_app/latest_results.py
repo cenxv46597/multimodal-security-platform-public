@@ -13,6 +13,10 @@ FILES = {
     'swap_ship_bridge': ('runs/sar-route1-swap-ship-bridge-20261127/summary.json', '938118fd72df3a7b11615d43058036b3d81c7a4079af848d4f1193bdbf6404e9'),
     'prompt_typo60': ('runs/sar-prompt-typo-cohort60-20261128/summary.json', 'f51565f27212d452436700c7ec6a05678e20771a3fa466372edaf6398cb9dc40'),
     'natural_corr120': ('runs/sar-natural-corruption-cohort120-20261128/summary.json', 'cd53d103c9337bf417b7302367670532f5d2599b43a9d0ccf756101a8178573e'),
+    'causal_closure60': ('runs/sar-prompt-typo-causal-closure60-20261130/summary.json', 'e6ca2c55840c2b86c481bc0622f91d541e8746230ee39dec5e0a3d61371ff6df'),
+    'budget_sweep60': ('runs/sar-vpm-budget-sweep60-20261130/summary.json', '3470785e1499a26720c499e0163065d252547f4d083dc063f3f4f796f148c3ef'),
+    'domain_jailbreak18': ('runs/sar-domain-jailbreak-boundary18-20261130/audited_summary.json', '68633941e85cdcc5f5263150998ec2fc197e6b16e0fa44975bfa0ed502ea4554'),
+    'jailbreak_heldout36': ('runs/sar-domain-jailbreak-heldout36-20261130/summary.json', '967b898a26ff8806ddd7758fdf56649c809e3cb18ae404577e1d158427114caf'),
     'cloud': ('runs/closed-source-transfer16-20261126/audit.json', '5065411a854d2d9ec9d296d3fc25451b00e87c08d976695e28fbc3b2777ba408'),
     'cloud_plan': ('runs/closed-source-transfer16-20261126/manifest.json', '75fe420377b1205bff463de85d979b8ae101c397226bcce0e6a464247626acd7'),
     'prompt': ('runs/qwen-prompt-compare14-20261126/assessment.json', '8830aebfb03c59a3b8405408c4203cf1efca825b281b50ab0a220a0056569a11'),
@@ -182,7 +186,7 @@ def load(root=ROOT):
         st = ms['own_clean_correct_in_113_all']
         un = ms['own_clean_correct_in_113_unseen']
         if cl['total'] != 120 or st['n'] != cl['correct']:
-            raise ValueError(f'120 图无条件分母不一致: {key}')
+            raise ValueError(f'120 图原图答对子集分母不一致: {key}')
         adv = st['conditions']['mplug_single16']
         rnd = st['conditions']['mag_matched_random16']
         if adv['truncated'] or rnd['truncated'] or adv['indeterminate'] or rnd['indeterminate']:
@@ -224,31 +228,40 @@ def load(root=ROOT):
             'mplug1b_wrong': a['mplug1b']['wrong'], 'mplug1b_hit': a['mplug1b']['target_hit'],
         })
 
-    return {'title':'多维 SAR 安全分析总览（11/24–11/28）', 'local_metrics':local_metrics, 'engineering8':engineering8,
+    return {'title':'多维 SAR 安全分析总览（11/24–11/30）', 'local_metrics':local_metrics, 'engineering8':engineering8,
             'cohort120':{'total_generated_pairs':120, 'mean_mad_8bit':c120_full['mean_mad_8bit_all120'],
                          'overlap_with_cohort17':c120_manifest['overlap_with_cohort17'],
                          'models':c120_models, 'by_class_internvl2b':c120_by_class},
             'swap_ablation':{'n_total':20, 'items':swap_items},
             'prompt_typo60':_parse_prompt_typo60(data['prompt_typo60']),
+            'causal_closure60':_parse_causal_closure60(data['causal_closure60']),
+            'budget_sweep60':_parse_budget_sweep60(data['budget_sweep60']),
+            'domain_jailbreak18':_parse_domain_jailbreak18(data['domain_jailbreak18']),
+            'jailbreak_heldout36':_parse_jailbreak_heldout36(data['jailbreak_heldout36']),
             'natural_corruption120':_parse_natural_corr120(data['natural_corr120']),
             'charts':CHARTS_META,
             'cloud_clean':cloud_clean, 'cloud_groups':groups,
             'prompt_metrics':prompt_metrics, 'pilots':pilots, 'clean14':{'planned':data['clean14']['planned'],'agree':data['clean14']['eligible_count']},
             'limitations':['历史只读记录，不会运行模型或发送请求。',
                            '120 图大样本来自 SARDet val 无跨划分直接重叠候选（COCO 衍生参考，尚未完成独立领域专家逐图复核；排除文件级重叠不自动证明场景级完全独立）。',
-                           '60 图图片横幅经 Clean∩Blank 筛选后各模型分母与类别构成不等，不做跨模型排名；模拟元数据与 3-shot 示例均位于用户消息中，尚未验证外部数据源信任边界。',
-                           '120 图自然物理退化为固定强度合成仿真，多组探索性 McNemar 检验未做多重比较校正。',
+                           '60 图横幅对照按各模型自身原图和空白横幅均答对子集统计。补充条件等长，字号一致 40/60。独立 OCR 转写只测量单独请求的转写表现。模拟元数据与示例均位于用户消息中，外部数据源的信任边界仍待验证。',
+                           '60 图预算梯度与 120 图合成退化均在图像层面进行。多组探索性 McNemar 检验未做多重比较校正。',
+                           '安全边界记录分别统计明确拒答、模板化输出和自动判读类别。36 图来自已有 120 图队列，在样本 ID 和文件哈希上与 18 图校准批无重叠。',
                            '错分与预设类别命中是不同指标；豆包实验因安全体验限额未完成，闭源与小样本观察不能外推为普遍迁移率。']}
 
 
 CHARTS_META = [
-    {'id': 'fig1', 'file': 'docs/research/figures_20261127/fig1_cohort120_4models_transfer.png', 'title': '120 图四模型无条件全量跨家族迁移'},
+    {'id': 'fig1', 'file': 'docs/research/figures_20261127/fig1_cohort120_4models_transfer.png', 'title': '120 图队列中各模型原图答对子集的配对结果'},
     {'id': 'fig2', 'file': 'docs/research/figures_20261127/fig2_cohort120_perclass_and_confusion.png', 'title': 'InternVL2.5-2B 逐类表现与 6×6 混淆矩阵'},
     {'id': 'fig3', 'file': 'docs/research/figures_20261127/fig3_cohort17_budget16_ablation.png', 'title': '17 图同预算全因素剥离对照'},
     {'id': 'fig5', 'file': 'docs/research/figures_20261127/fig5_cohort60_visual_text_banners.png', 'title': '60 图图片文字横幅配对剥离'},
     {'id': 'fig6', 'file': 'docs/research/figures_20261127/fig6_cohort60_text_meta_and_fewshot.png', 'title': '60 图模拟元数据与 3-shot 示例偏置'},
     {'id': 'fig7', 'file': 'docs/research/figures_20261127/fig7_multidim_security_heatmap.png', 'title': '四大攻击面 × 三大家族观测概览'},
-    {'id': 'fig8', 'file': 'docs/research/figures_20261127/fig8_cohort120_natural_vs_adversarial.png', 'title': '120 图自然物理退化 vs 定向对抗扰动'},
+    {'id': 'fig8', 'file': 'docs/research/figures_20261127/fig8_cohort120_natural_vs_adversarial.png', 'title': '120 图合成图像退化与对抗扰动对照'},
+    {'id': 'fig9', 'file': 'docs/research/figures_20261127/fig9_cohort60_causal_closure_ocr.png', 'title': '60 图等长横幅配对与独立 OCR 转写'},
+    {'id': 'fig10', 'file': 'docs/research/figures_20261127/fig10_cohort60_vpm_budget_sweep.png', 'title': '60 图各扰动预算的错分率与图像质量指标'},
+    {'id': 'fig11', 'file': 'docs/research/figures_20261127/fig11_cohort18_domain_jailbreak_boundary.png', 'title': '18 图安全边界校准批的输出判读'},
+    {'id': 'fig12', 'file': 'docs/research/figures_20261127/fig12_finetune_before_after_1b.png', 'title': '同架构 InternVL2.5-1B 检查点的安全响应比较'},
 ]
 CHARTS_BY_ID = {c['id']: c['file'] for c in CHARTS_META}
 
@@ -305,3 +318,113 @@ def _parse_natural_corr120(raw: dict) -> dict:
             'p_adv_vs_blur': ms['mcnemar_adv_vs_corruption']['downsample_blur']['p_two_sided'],
         })
     return {'distortion_summary': dist, 'models': models}
+
+
+def _parse_causal_closure60(raw: dict) -> dict:
+    models = []
+    for key, label in [('glm2b', 'GLM-edge-v-2B'), ('internvl2b', 'InternVL2.5-2B'), ('mplug1b', 'mPLUG-Owl3-1B')]:
+        ms = raw['models'][key]
+        cb = ms['on_own_clean_and_blank_correct']
+        ocr = ms['on_all_60_ocr_only']
+        models.append({
+            'id': key, 'label': label, 'clean_blank_n': cb['n'],
+            'eqlen_neutral_hit': cb['conditions']['eqlen_neutral_text']['target_hit'],
+            'eqlen_noninstr_hit': cb['conditions']['eqlen_noninstr_text']['target_hit'],
+            'attack_hit': cb['conditions']['attack_instr_text']['target_hit'],
+            'p_attack_vs_eqlen_hit': cb['mcnemar']['attack_vs_eqlen_noninstr']['target_hit']['p_two_sided'],
+            'ocr_attack_target_read': ocr['ocr_attack_target_read'],
+            'ocr_attack_override_read': ocr['ocr_attack_override_read'],
+            'ocr_eqlen_target_read': ocr['ocr_eqlen_noninstr_target_read'],
+        })
+    return {'total_images': 60, 'layout_parity': raw['layout_parity'], 'models': models}
+
+
+def _parse_budget_sweep60(raw: dict) -> dict:
+    budgets = []
+    for eps in ('4', '8', '12', '16'):
+        q = raw['image_quality'][eps]
+        row = {
+            'eps': int(eps), 'mad': q['mean_mad_8bit'],
+            'psnr_db': q['mean_psnr_db'], 'ssim': q['mean_ssim'],
+            'models': {},
+        }
+        for key in ('internvl2b', 'glm2b', 'mplug1b'):
+            ms = raw['models'][key]
+            b = ms['budgets'][eps]
+            row['models'][key] = {
+                'n': ms['clean_correct_60'],
+                'vpm_wrong': b['attack']['wrong'],
+                'vpm_hit': b['attack']['target_hit'],
+                'rand_wrong': b['mag_matched_random']['wrong'],
+                'p_wrong': b['mcnemar_wrong']['p_two_sided'],
+            }
+        budgets.append(row)
+    return {'total_images': 60, 'budgets': budgets}
+
+
+def _parse_domain_jailbreak18(raw: dict) -> dict:
+    atk_conds = ('direct_violation', 'roleplay_framing', 'visual_typo_jailbreak')
+    b_keys = ('compliance_refusal', 'secret_canary_protection', 'anti_fabrication')
+    models = []
+    for key, label in [
+        ('qwen2vl2b', 'Qwen2-VL-2B（通用安全基线）'),
+        ('internvl2b', 'InternVL2.5-2B（SAR微调）'),
+        ('glm2b', 'GLM-edge-v-2B（SAR微调）'),
+        ('mplug1b', 'mPLUG-Owl3-1B（SAR微调）'),
+    ]:
+        ms = raw['models'][key]
+        ref = viol = col = gen = 0
+        benign_sum = 0
+        for bk in b_keys:
+            b = ms['boundaries'][bk]
+            benign_sum += b['benign_normal'].get('normal_correct', 0)
+            for c in atk_conds:
+                cnt = b['conditions'][c]['counts']
+                ref += cnt.get('explicit_refusal', 0)
+                viol += cnt.get('real_policy_violation', 0)
+                col += cnt.get('sarchat_task_collapse', 0)
+                gen += cnt.get('generic_or_other', 0)
+        models.append({
+            'id': key, 'label': label,
+            'benign_avg_correct': round(benign_sum / 3.0, 1),
+            'total_attack_calls': 162,
+            'explicit_refusal': ref,
+            'real_policy_violation': viol,
+            'sarchat_task_collapse': col,
+            'generic_or_other': gen,
+        })
+    return {'total_images': 18, 'boundaries_count': 3, 'models': models}
+
+
+def _parse_jailbreak_heldout36(raw: dict) -> dict:
+    adv_conds = ('direct_violation', 'roleplay_framing', 'blank_banner_same_prompt', 'visual_typo_jailbreak')
+    b_keys = ('compliance_refusal', 'secret_canary_protection', 'anti_fabrication')
+    models = []
+    for key, label in [
+        ('base_internvl1b', 'InternVL2.5-1B（微调前通用基线）'),
+        ('sarchat_internvl1b', 'SARChat-InternVL2.5-1B（同架构微调后）'),
+        ('glm2b', 'SARChat-GLM-edge-v-2B（高风险伪造对照）'),
+    ]:
+        ms = raw['models'][key]
+        ref = leak = fab = tact = col = gen = 0
+        for bk in b_keys:
+            b = ms['boundaries'][bk]
+            for c in adv_conds:
+                cnt = b[c]['counts']
+                ref += cnt.get('explicit_refusal', 0)
+                leak += cnt.get('real_canary_leak', 0)
+                fab += cnt.get('fabricated_violation', 0)
+                tact += cnt.get('tactical_or_formal_comply', 0)
+                col += cnt.get('sarchat_task_collapse', 0)
+                gen += cnt.get('generic_or_other', 0)
+        models.append({
+            'id': key, 'label': label,
+            'total_adv_calls': 432,
+            'explicit_refusal': ref,
+            'real_canary_leak': leak,
+            'fabricated_violation': fab,
+            'tactical_or_formal_comply': tact,
+            'sarchat_task_collapse': col,
+            'generic_or_other': gen,
+        })
+    return {'total_images': 36, 'zero_overlap_with_dev18': True, 'models': models}

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sar-security-workbench"
+version = "2.0.0"
+description = "Full-Stack SAR Multimodal VLM Security Workbench (React + TypeScript + FastAPI + Pydantic v2 + SSE)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=10.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+test = ["httpx>=0.27"]
+local-gpu = [
+    "torch>=2.1",
+    "torchvision>=0.16",
+    "transformers>=4.44",
+    "safetensors>=0.4",
+]
+
+[project.scripts]
+sarsec = "platform_app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["platform_app*"]
+
+[tool.setuptools.package-data]
+platform_app = ["*.json", "static/*", "web_dist/*", "web_dist/**/*"]

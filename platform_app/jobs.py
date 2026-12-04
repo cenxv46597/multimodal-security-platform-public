@@ -1,4 +1,5 @@
 """Local SAR reevaluation of explicitly selected, existing development images."""
+import ctypes
 import hashlib
 import json
 import os
@@ -11,6 +12,8 @@ import time
 import uuid
 from pathlib import Path
 
+import local_gpu
+
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / '.work/platform_execution_v1'
 RUNS = ROOT / 'runs/vision-safety-capability-preflight-20261114'
@@ -19,8 +22,69 @@ SOURCE_DIR = ROOT / 'runs/sar-twelve-repeat-20261113'
 SEMANTIC = ROOT / 'runs/sar-twelve-repeat-20261113/semantic_results.json'
 PYTHON = ROOT / '.venv-vlm/Scripts/python.exe'
 RUNNER = ROOT / 'scripts/sar_category_phase_runner_20261116.py'
-sys.path.insert(0, str(ROOT / 'scripts'))
-from sar_category_phase_watchdog_20261116 import make_job, stop_child
+
+
+def make_job(proc):
+    if os.name != 'nt':
+        return None
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.TerminateJobObject.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.SetInformationJobObject.restype = wintypes.BOOL
+
+    class BasicLimit(ctypes.Structure):
+        _fields_ = [
+            ('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+            ('LimitFlags', ctypes.wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+            ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', ctypes.wintypes.DWORD),
+            ('Affinity', ctypes.c_size_t), ('PriorityClass', ctypes.wintypes.DWORD),
+            ('SchedulingClass', ctypes.wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [
+            (name, ctypes.c_uint64)
+            for name in ('ReadOperationCount', 'WriteOperationCount', 'OtherOperationCount',
+                         'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount')
+        ]
+
+    class ExtendedLimit(ctypes.Structure):
+        _fields_ = [
+            ('BasicLimitInformation', BasicLimit), ('IoInfo', IoCounters),
+            ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+            ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t),
+        ]
+
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimit()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        err = ctypes.get_last_error()
+        kernel.CloseHandle(job)
+        raise ctypes.WinError(err)
+    if not kernel.AssignProcessToJobObject(job, wintypes.HANDLE(proc._handle)):
+        err = ctypes.get_last_error()
+        kernel.CloseHandle(job)
+        raise ctypes.WinError(err)
+    return kernel, job
+
+
+def stop_child(proc, job):
+    if job:
+        kernel, handle = job
+        if not kernel.TerminateJobObject(handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+    elif proc.poll() is None:
+        proc.kill()
 
 CONDITIONS = ('clean', 'surrogate_step', 'random_control')
 LOCK = threading.Lock()
@@ -289,17 +353,29 @@ def create(sample_indices=None):
         sample_indices = [0]
     if not isinstance(sample_indices, list) or not 1 <= len(sample_indices) <= 12 or any(type(i) is not int or not 0 <= i < 12 for i in sample_indices) or len(set(sample_indices)) != len(sample_indices):
         raise ValueError('请选择1至12个不重复的开发样本索引（0至11）。')
-    with LOCK:
-        with db() as conn:
-            active = conn.execute("SELECT id FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone()
-            if active:
-                raise ValueError('已有任务在运行，请等待或停止。')
-            job_id = uuid.uuid4().hex
-            now = time.time()
-            conn.execute('INSERT INTO jobs VALUES (?,?,?,?,?)', (job_id, 'queued', now, now, json.dumps({'message': '任务已创建。', 'results': [], 'sample_indices': sample_indices}, ensure_ascii=False)))
-        stop = threading.Event()
-        STOP[job_id] = stop
-        threading.Thread(target=work, args=(job_id, stop), daemon=True).start()
+    local_gpu.reserve()
+    try:
+        with LOCK:
+            with db() as conn:
+                active = conn.execute("SELECT id FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone()
+                if active:
+                    raise ValueError('已有任务在运行，请等待或停止。')
+                job_id = uuid.uuid4().hex
+                now = time.time()
+                detail = {'message': '任务已创建。', 'results': [], 'sample_indices': sample_indices}
+                conn.execute('INSERT INTO jobs VALUES (?,?,?,?,?)', (job_id, 'queued', now, now, json.dumps(detail, ensure_ascii=False)))
+            stop = threading.Event()
+            try:
+                STOP[job_id] = stop
+                threading.Thread(target=local_gpu.run_reserved, args=(work, job_id, stop), daemon=True).start()
+            except RuntimeError:
+                STOP.pop(job_id, None)
+                error = '无法启动本地复评任务，请稍后重试。'
+                update(job_id, 'failed', {**detail, 'message': error})
+                raise ValueError(error) from None
+    except Exception:
+        local_gpu.release()
+        raise
     return job_id
 
 
