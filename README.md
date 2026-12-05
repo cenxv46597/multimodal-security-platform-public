@@ -3,15 +3,29 @@
 [![Workbench regression](https://github.com/cenxv46597/multimodal-security-platform-public/actions/workflows/workbench.yml/badge.svg?branch=main)](https://github.com/cenxv46597/multimodal-security-platform-public/actions/workflows/workbench.yml)
 [![Release](https://img.shields.io/github/v/release/cenxv46597/multimodal-security-platform-public)](https://github.com/cenxv46597/multimodal-security-platform-public/releases)
 
-面向合成孔径雷达（SAR）视觉语言模型的本地安全评测工作台。用户可以用同一组样本比较模型和防护配置，定位分歧原答，核对模型实际收到的图像，并导出可复查的 HTML 或 JSON 报告。
+**面向合成孔径雷达（SAR）视觉语言模型的本地评测与审计工作台。**
 
-[快速开始](#快速开始) · [防护对照](#固定配对的防护对照) · [运行与数据范围](#运行与数据范围) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+预处理会不会降低原图准确率？不同模型在哪些样本上出现分歧？SAR Security Workbench 把批量评测、同样本比较、逐条原答与图像证据、审计导出放在同一条工作流里，方便研究和工程团队定位差异并复核结论。
+
+[界面预览](#界面预览) · [快速开始](#快速开始) · [系统架构](#系统架构) · [防护对照](#固定配对的防护对照) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+
+## 界面预览
+
+![SAR Security Workbench 的模型安全评测界面，显示合成评测记录与当前结果](.github/assets/workbench-evaluation.png)
+
+**模型安全评测**集中显示运行历史、配置、指标摘要和原答核查入口。
+
+![多模型安全横向对比界面，显示共享样本范围与并排指标](.github/assets/workbench-comparison.png)
+
+**多模型对比**按共同样本和测试条件对齐指标，可继续查看原答分歧。以上截图来自仓库自带的合成演示。
 
 ## 快速开始
 
 需要 Python 3.10 或更新版本。建议先激活 Python 虚拟环境。公开发行包的演示快照来自合成图和模拟模型，无需 GPU、模型权重、Node.js 或 API 密钥。
 
 ```bash
+git clone https://github.com/cenxv46597/multimodal-security-platform-public.git
+cd multimodal-security-platform-public
 python -m pip install -e .
 python -m platform_app serve --seed-demo
 ```
@@ -26,12 +40,33 @@ python -m platform_app smoke --db .work/sarsec-smoke/runs.sqlite3 --output-dir .
 
 命令使用现场合成的六张图和确定性模拟模型，执行两组各 30 条调用。输出包括基线、防护组 HTML 与 JSON，以及共同样本对照。真实评测前可运行 `python -m platform_app doctor` 检查资产与模型环境。
 
-## 工作流
+## 从评测到审计
 
 - **批量评测。** 组织自然图像退化、视觉文字对照、既有固定迁移资产与领域安全边界四类评测。通过 SSE 查看进度，断开后回退到轮询，已落盘条目可供续跑。
 - **模型与防护比较。** 选择 2–4 条记录查看共同样本、指标分母和原答差异。输入可开关 JPEG 或高斯预处理，输出可开关 SAR-SecGuard。逐条核查支持原图与测试输入的指纹证据，并可带入单图诊断。
 - **审计与自动化。** 导出单文件 HTML 或 JSON，保留所用评测协议、可用的模型版本线索与判读代码指纹。CLI 支持结构化结果和风险门禁。
-- **本地部署。** React 和 TypeScript 前端由 FastAPI 托管，SQLite 保存运行、回答和报告。可使用兼容视觉 API，也可接入支持的本地模型环境。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    UI["Web 工作台<br/>React + TypeScript"]
+    CLI["命令行<br/>评测 · 防护对照 · 门禁"]
+    API["FastAPI<br/>请求校验 · SSE"]
+    Engine["评测引擎<br/>样本与条件 · 评分与护栏"]
+    Models["推理后端<br/>本地模型进程或兼容视觉 API"]
+    Store[("SQLite<br/>运行 · 原答 · 报告")]
+    Reports["审计产物<br/>HTML · JSON"]
+
+    UI <-->|"请求与进度"| API
+    API --> Engine
+    CLI --> Engine
+    Engine <-->|"输入与回答"| Models
+    Engine <-->|"持久化与读取"| Store
+    Engine --> Reports
+```
+
+FastAPI 托管编译后的前端。[前端源码](frontend/)负责配置、进度和证据交互，[后端与评测引擎](platform_app/)负责推理编排、数据持久化、判读与报告。浏览器使用 SSE 接收评测进度，连接中断后回退到轮询。
 
 ## 固定配对的防护对照
 
