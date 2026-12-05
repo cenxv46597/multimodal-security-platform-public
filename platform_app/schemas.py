@@ -13,7 +13,7 @@ class HealthResponse(BaseModel):
     engine: str = 'FastAPI + Pydantic v2'
     frontend_mode: Literal['react-ts', 'legacy-static']
     sse_supported: bool = True
-    openapi_url: str = '/api/docs'
+    openapi_url: str | None = None
 
 
 class EvalRunCreatePayload(StrictModel):

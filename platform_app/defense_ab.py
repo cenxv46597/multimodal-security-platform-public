@@ -5,7 +5,10 @@ import hashlib
 import json
 from pathlib import Path
 
-from .scoring import exact_mcnemar_two_sided
+try:
+    from .scoring import exact_mcnemar_two_sided
+except ImportError:  # Imported as a flat module by the FastAPI/legacy server.
+    from scoring import exact_mcnemar_two_sided
 
 
 CLASSIFIED = {'correct', 'wrong'}
@@ -168,6 +171,33 @@ def compare_defense(baseline, defended):
         pairs = [(left[key], right[key]) for key in boundary_keys if key[2].split(':', 1)[0] == name]
         result['domain_jailbreak'][name] = _boundary_metrics(pairs, after['enable_guardrail'])
     return result
+
+
+_ERROR_HINTS = (
+    ('Supply two distinct completed', '请选择两条不同且已完成的评测记录（内置演示快照不参与配对）。'),
+    ('Runs differ in suites', '两条记录的评测项目不同。'),
+    ('Runs differ in', '两条记录的配置不一致'),
+    ('Both runs must preserve raw-output', '两条记录都需使用原始输出计分协议（raw_output_v1）。'),
+    ('The baseline must have both defenses disabled', '基线记录必须同时关闭输入预处理和输出护栏。'),
+    ('The defended arm must enable', '防护记录至少需要开启一项防护。'),
+    ('Each export must contain all planned', '两条记录都必须完成全部计划调用。'),
+    ('Duplicate or incomplete result', '记录中存在重复或未完成的条目'),
+    ('Runs contain different sample conditions', '两条记录的样本条件集合不同。'),
+    ('Labels differ', '参考标签或诱导目标不一致'),
+    ('Missing or mismatched', '图像指纹缺失或不一致'),
+    ('Missing input evidence or modified baseline input', '基线输入指纹缺失或基线输入被修改'),
+    ('Unequal model inputs in an output-only', '仅输出护栏对照中模型输入不一致'),
+    ('Guardrail evidence missing', '缺少护栏判读证据'),
+)
+
+
+def localize_error(message):
+    """Return a Chinese explanation for a compare_defense validation error."""
+    for prefix, hint in _ERROR_HINTS:
+        if message.startswith(prefix):
+            detail = message[len(prefix):].strip(' .')
+            return f'{hint}（{detail}）' if detail and not hint.endswith('。') else hint
+    return message
 
 
 def main():

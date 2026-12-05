@@ -41,6 +41,7 @@ from reporting import (
     KB_PATH,
     LLM_REPORT_SYSTEM_PROMPT,
     call_text_llm_api,
+    llm_report_completion,
     load_knowledge_base,
     render_offline_audit_html,
     select_knowledge_for_suites,
@@ -141,6 +142,11 @@ LOCAL_MODEL_ORDER = tuple(LOCAL_MODELS.keys())
 MANIFEST60_REL = 'runs/sar-prompt-typo-cohort60-20261128/manifest60.json'
 MANIFEST60_SHA256 = '0146d7947d87ce93134a4f8f27ca977e7b2fdc8db6a168760f163b27c0fc1b14'
 VPM_IMAGES_REL = 'runs/sar-route1-cohort120-mplug16-20261127/images'
+TRANSFER_ASSET = {
+    'source_model': 'SARChat-mPLUG-Owl3-1B',
+    'source_component': '视觉编码器',
+    'asset_version': 'mplug_single16 · 2026-11-27',
+}
 
 CLASSES = ('ship', 'aircraft', 'car', 'tank', 'bridge', 'harbor')
 VALID_COUNTS = (6, 18)
@@ -244,6 +250,7 @@ def _db_connect(db_path: Path = None):
                 conn.execute("ALTER TABLE eval_runs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'")
             conn.commit()
         conn.execute('CREATE INDEX IF NOT EXISTS idx_eval_items_run ON eval_items(run_id, suite)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_eval_runs_created ON eval_runs(created_at, id)')
         conn.execute(
             """CREATE TABLE IF NOT EXISTS eval_reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1232,6 +1239,10 @@ def _configured_provenance(cfg: dict, root: Path) -> dict:
     }
     if opts.get('dataset_mode', 'frozen_sar') == 'frozen_sar':
         evidence['sample_manifest_sha256'] = MANIFEST60_SHA256
+    if 'adversarial_transfer' in cfg['suites']:
+        evidence['transfer_asset'] = dict(TRANSFER_ASSET)
+        if VPM_HASHES_PATH.is_file():
+            evidence['transfer_asset_index_sha256'] = hashlib.sha256(VPM_HASHES_PATH.read_bytes()).hexdigest()
     local_model = cfg.get('local_model')
     if cfg.get('backend') == 'local' and local_model in LOCAL_MODELS:
         snapshot = LOCAL_MODELS[local_model]['snap_rel']
@@ -1727,6 +1738,7 @@ def list_runs(limit: int = 30, db_path: Path = None) -> dict:
         'runs': [_run_row_to_dict(r) for r in rows],
         'suites': [SUITE_META[s] for s in SUITE_ORDER],
         'valid_counts': list(VALID_COUNTS),
+        'transfer_asset': TRANSFER_ASSET,
         'local_models': local_models_catalog(root=ROOT),
         'baselines': builtin_baselines(),
         'knowledge_base': {
@@ -1738,6 +1750,45 @@ def list_runs(limit: int = 30, db_path: Path = None) -> dict:
                 for s in SUITE_ORDER if s in kb.get('suite_knowledge', {})
             ],
         },
+    }
+
+
+def search_run_history(*, q='', start=None, end=None, time_basis='created', oldest_first=False,
+                       page=1, page_size=20, db_path=None):
+    """Page through lightweight run metadata; report time is the latest saved AI report."""
+    latest_report = '(SELECT MAX(created_at) FROM eval_reports WHERE run_id=r.id)'
+    timestamp = latest_report if time_basis == 'report' else 'r.created_at'
+    clauses, params = [], []
+    if q.strip():
+        clauses.append('(instr(lower(r.model_name), lower(?)) > 0 OR instr(lower(r.id), lower(?)) > 0)')
+        params.extend([q.strip()] * 2)
+    if time_basis == 'report':
+        clauses.append(f'{timestamp} IS NOT NULL')
+    if start is not None:
+        clauses.append(f'{timestamp} >= ?')
+        params.append(start)
+    if end is not None:
+        clauses.append(f'{timestamp} < ?')
+        params.append(end)
+    where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
+    direction = 'ASC' if oldest_first else 'DESC'
+    with _db_connect(db_path) as conn:
+        conn.execute('BEGIN')
+        stats = {r['status']: r['total'] for r in conn.execute(
+            'SELECT status, COUNT(*) AS total FROM eval_runs GROUP BY status'
+        )}
+        total = conn.execute(f'SELECT COUNT(*) FROM eval_runs r {where}', params).fetchone()[0]
+        page = min(page, max(1, (total + page_size - 1) // page_size))
+        rows = conn.execute(
+            f'''SELECT r.id, r.model_name, r.status, r.created_at, r.is_demo,
+                       r.sample_count, r.completed_calls, r.planned_calls, {latest_report} AS report_at
+                FROM eval_runs r {where}
+                ORDER BY {timestamp} {direction}, r.id {direction} LIMIT ? OFFSET ?''',
+            (*params, page_size, (page - 1) * page_size),
+        ).fetchall()
+    return {
+        'runs': [dict(r, is_demo=bool(r['is_demo'])) for r in rows],
+        'total': total, 'page': page, 'page_size': page_size, 'stats': stats,
     }
 
 
@@ -1764,6 +1815,7 @@ def get_run(run_id: str, suite_filter: str = None, judgment_filter: str = None, 
     result['items'] = items
     result['baselines'] = builtin_baselines()
     result['radar_scores'] = _compute_radar_scores(result['summary'])
+    report_usage = json.loads(rep_row['usage_json'] or '{}') if rep_row else {}
     result['llm_report'] = (
         {
             'id': rep_row['id'],
@@ -1771,7 +1823,8 @@ def get_run(run_id: str, suite_filter: str = None, judgment_filter: str = None, 
             'llm_model': rep_row['llm_model'],
             'endpoint': rep_row['endpoint'],
             'markdown': rep_row['markdown'],
-            'usage': json.loads(rep_row['usage_json'] or '{}'),
+            'usage': report_usage,
+            'completion_status': llm_report_completion(report_usage),
         }
         if rep_row else None
     )
@@ -1853,6 +1906,7 @@ def _save_llm_report(
     now = time.time()
     endpoint = redact_endpoint(url)
     usage = dict(reply.get('usage') or {})
+    usage['report_finish_reason'] = reply.get('finish_reason')
     if kb_ctx:
         usage['kb_version'] = kb_ctx['version']
         usage['kb_ids'] = kb_ctx['kb_ids']
@@ -1877,6 +1931,7 @@ def _save_llm_report(
         'endpoint': endpoint,
         'markdown': reply['content'],
         'usage': usage,
+        'completion_status': llm_report_completion(usage),
     }
 
 

@@ -63,7 +63,13 @@ try {
     if (new URL(request.url()).pathname === `/api/eval-runs/${runId}`) detailRequests++;
   });
   await page.goto(base);
-  await page.locator('#eval-history').getByRole('button', { name: /Browser polling model/ }).click();
+  await page.getByRole('heading', { name: '历史评测', exact: true }).waitFor();
+  assert.equal(await page.locator('#eval-run-detail').count(), 0);
+  await page.getByRole('searchbox', { name: '搜索记录' }).fill('polling');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.getByText('找到 1 条记录').waitFor();
+  await page.locator('#eval-history').getByRole('link', { name: /Browser polling model/ }).click();
+  await page.waitForURL(`**/evaluations/${runId}`);
   await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('0/30'));
   await page.waitForResponse((response) =>
     new URL(response.url()).pathname === `/api/eval-runs/${runId}` && streamAttempts > 0,
@@ -72,7 +78,13 @@ try {
   const release = await page.request.get(`${base}/__browser_fixture/release`);
   assert.equal((await release.json()).run_id, runId);
   await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('30/30'));
-  console.log('Passed SSE interruption and polling recovery');
+  await page.getByRole('button', { name: /返回历史评测/ }).click();
+  await page.getByText('找到 1 条记录').waitFor();
+  assert.equal(await page.getByRole('searchbox', { name: '搜索记录' }).inputValue(), 'polling');
+  await page.goForward();
+  await page.waitForURL(`**/evaluations/${runId}`);
+  await page.getByRole('heading', { name: /评测结果 · Browser polling model/ }).waitFor();
+  console.log('Passed history search, detail navigation, and SSE polling recovery');
 
   await page.getByRole('button', { name: /多模型对比/ }).click();
   await page.locator('#compare-coverage').waitFor();
@@ -86,8 +98,20 @@ try {
   await page.getByRole('heading', { name: '同一样本逐条原答 Diff' }).waitFor();
   console.log('Passed matched A/B comparison');
 
+  await page.locator('#defense-ab-baseline').waitFor();
+  assert.match(await page.locator('#defense-ab-defended option:checked').innerText(), /JPEG Q=75/);
+  await page.locator('#defense-ab-run').click();
+  await page.waitForFunction(() => document.querySelector('#defense-ab-status')?.textContent?.includes('已配对 30'));
+  const cleanRow = page.locator('#defense-ab-result tr[data-condition="clean"]');
+  assert.match(await cleanRow.innerText(), /6/);
+  assert.equal(await page.locator('#defense-ab-download').count(), 1);
+  console.log('Passed fixed-pair defense A/B panel');
+
   await page.getByRole('button', { name: /模型安全评测/ }).click();
-  await page.locator('#eval-history').getByRole('button', { name: /Browser paired model/ }).first().click();
+  await page.getByRole('button', { name: '重置', exact: true }).click();
+  await page.locator('#eval-history').getByRole('link', { name: /Browser paired model/ }).first().click();
+  await page.getByRole('heading', { name: /评测结果 · Browser paired model/ }).waitFor();
+  await page.reload();
   await page.getByRole('button', { name: '逐条原答核查' }).click();
   await page.getByRole('button', { name: '查看图像证据' }).first().click();
   const dialog = page.getByRole('dialog');

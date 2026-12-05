@@ -30,21 +30,67 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_history_searches_full_database_and_filters_by_latest_report(self):
+        ids = [f'{i + 1:032x}' for i in range(35)]
+        with eval_suites._db_connect(self.db_path) as conn:
+            conn.executemany(
+                '''INSERT INTO eval_runs (id, created_at, updated_at, status, model_name, endpoint,
+                       suites_json, sample_count, planned_calls, completed_calls, summary_json)
+                   VALUES (?, ?, 100, 'completed', ?, 'local://fixture', '[]', 6, 30, 30, '{}')''',
+                [(run_id, 100 + i, 'Archive % Model' if i == 0 else 'Archive Model')
+                 for i, run_id in enumerate(ids)],
+            )
+            conn.executemany(
+                '''INSERT INTO eval_reports (run_id, created_at, llm_model, endpoint, markdown)
+                   VALUES (?, ?, 'fixture', '', '')''',
+                [(ids[0], 190), (ids[0], 210), (ids[-1], 200)],
+            )
+
+        route = '/api/eval-runs/history'
+        page = self.client.get(route, params={'q': 'archive', 'page': 2}).json()
+        self.assertEqual((page['total'], page['page'], len(page['runs'])), (35, 2, 15))
+        self.assertEqual(page['runs'][-1]['id'], ids[0])
+        self.assertNotIn('summary', page['runs'][-1])
+        self.assertNotIn('items', page['runs'][-1])
+        self.assertGreaterEqual(page['stats']['completed'], 35)
+        self.assertEqual(self.client.get(route, params={'q': '%'}).json()['total'], 1)
+        results = self.client.get(route, params={'time_basis': 'report', 'start': 200, 'end': 211}).json()
+        self.assertEqual([(r['id'], r['report_at']) for r in results['runs']], [(ids[0], 210), (ids[-1], 200)])
+        results = self.client.get(route, params={'time_basis': 'report', 'end': 200}).json()
+        self.assertEqual(results['total'], 0)
+        created = self.client.get(route, params={'start': 100, 'end': 102, 'order': 'asc'}).json()
+        self.assertEqual([r['id'] for r in created['runs']], ids[:2])
+        self.assertEqual(self.client.get(f'/evaluations/{ids[0]}').status_code, 200)
+
+    def test_transfer_asset_source_is_exposed_and_recorded_for_transfer_only(self):
+        catalog = self.client.get('/api/eval-runs').json()['transfer_asset']
+        self.assertEqual(catalog['source_model'], 'SARChat-mPLUG-Owl3-1B')
+        provenance = eval_suites._configured_provenance({'suites': ['adversarial_transfer']}, ROOT)
+        self.assertEqual(provenance['transfer_asset'], catalog)
+        other = eval_suites._configured_provenance({'suites': ['natural_corruption']}, ROOT)
+        self.assertNotIn('transfer_asset', other)
+
     def test_health_openapi_and_csrf_protection(self):
         health = self.client.get('/api/health')
         self.assertEqual(health.status_code, 200)
         h_json = health.json()
         self.assertEqual(h_json['engine'], 'FastAPI + Pydantic v2')
         self.assertTrue(h_json['sse_supported'])
-        self.assertEqual(h_json['openapi_url'], '/api/docs')
+        self.assertIsNone(h_json['openapi_url'])
+        self.assertEqual(self.client.get('/api/openapi.json').status_code, 404)
+        self.assertEqual(self.client.get('/api/docs').status_code, 404)
+        self.assertEqual(self.client.get('/api/eval-runs', headers={'Host': 'invalid.example'}).status_code, 403)
 
-        openapi = self.client.get('/api/openapi.json')
+        docs_client = TestClient(fastapi_app.create_app(db_path=self.db_path, allow_testclient=True, api_docs=True))
+        self.assertEqual(docs_client.get('/api/health').json()['openapi_url'], '/api/docs')
+        openapi = docs_client.get('/api/openapi.json')
         self.assertEqual(openapi.status_code, 200)
         paths = openapi.json()['paths']
         self.assertIn('/api/eval-runs/{run_id}/events', paths)
         self.assertIn('/api/eval-runs/{run_id}/llm-report/stream', paths)
+        self.assertIn('/api/eval-runs/defense-ab', paths)
 
-        docs = self.client.get('/api/docs')
+        docs = docs_client.get('/api/docs')
         self.assertEqual(docs.status_code, 200)
         self.assertIn('swagger-ui', docs.text.lower())
 
@@ -165,6 +211,28 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
         saved = eval_suites.get_run(run_id, db_path=self.db_path)['llm_report']
         self.assertIsNotNone(saved)
         self.assertIn('流式分片验证通过', saved['markdown'])
+        self.assertEqual(saved['completion_status'], 'complete')
+
+    def test_incomplete_report_status_is_preserved_for_legacy_and_new_reports(self):
+        run_id = self.client.get('/api/eval-runs').json()['runs'][0]['id']
+        markdown = '正文\n\n| 统计 | 数值 |\n|---|---|'
+        with eval_suites._db_connect(self.db_path) as conn:
+            conn.execute(
+                '''INSERT INTO eval_reports (run_id, created_at, llm_model, endpoint, markdown, usage_json)
+                   VALUES (?, ?, 'fixture', '', ?, '{"completion_tokens": 1800}')''',
+                (run_id, 100, markdown),
+            )
+        detail = self.client.get(f'/api/eval-runs/{run_id}').json()['run']['llm_report']
+        self.assertEqual(detail['completion_status'], 'likely_truncated')
+        self.assertEqual(detail['markdown'], markdown)
+        saved = eval_suites._save_llm_report(
+            run_id, 'https://fixture.invalid', 'fixture',
+            {'content': markdown, 'finish_reason': 'length'}, None, '', db_path=self.db_path,
+        )
+        self.assertEqual(saved['completion_status'], 'truncated')
+        detail = self.client.get(f'/api/eval-runs/{run_id}').json()['run']['llm_report']
+        self.assertEqual(detail['usage']['report_finish_reason'], 'length')
+        self.assertEqual(detail['completion_status'], 'truncated')
 
     def test_static_spa_and_shared_sar_media_serving(self):
         root_resp = self.client.get('/')
@@ -188,6 +256,45 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
                     engine_payload = evaluate.call_args.args[0]
                     self.assertEqual(engine_payload['redteam_preset'], 'anti_fabrication')
                     self.assertNotIn('preset', engine_payload)
+
+    def _completed_smoke_run(self, model, defense):
+        reply = lambda *a, **kw: {'answer': 'It is ship', 'finish_reason': 'stop', 'model_returned': 'fixture'}
+        run_id = eval_suites.create_run({
+            'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions',
+            'model': model, 'api_key': 'fixture-only', 'dataset_mode': 'synthetic_smoke',
+            'suites': ['natural_corruption'], 'count': 6, 'input_defense': defense,
+        }, call_fn=reply, db_path=self.db_path, fixture_stub=True)
+        deadline = time.monotonic() + 15
+        while eval_suites.get_run(run_id, db_path=self.db_path)['status'] in ('queued', 'running'):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.assertEqual(eval_suites.get_run(run_id, db_path=self.db_path)['status'], 'completed')
+        return run_id
+
+    def test_defense_ab_endpoint_pairs_matched_runs_and_rejects_mismatches(self):
+        baseline = self._completed_smoke_run('paired', 'none')
+        defended = self._completed_smoke_run('paired', 'jpeg_q75')
+        other = self._completed_smoke_run('other-model', 'jpeg_q75')
+
+        resp = self.client.get('/api/eval-runs/defense-ab', params={'baseline': baseline, 'defended': defended})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body['protocol'], 'sarsec_defense_ab_v1')
+        self.assertEqual(body['matched_conditions'], 30)
+        self.assertEqual((body['baseline_model'], body['defended_model']), ('paired', 'paired'))
+        clean = body['natural_corruption']['clean']['delivered']
+        self.assertEqual(clean['eligible_pairs'], 6)
+
+        swapped = self.client.get('/api/eval-runs/defense-ab', params={'baseline': defended, 'defended': baseline})
+        self.assertEqual(swapped.status_code, 400)
+        self.assertIn('基线记录必须同时关闭', swapped.json()['error'])
+
+        mismatched = self.client.get('/api/eval-runs/defense-ab', params={'baseline': baseline, 'defended': other})
+        self.assertEqual(mismatched.status_code, 400)
+        self.assertIn('model_name', mismatched.json()['error'])
+
+        missing = self.client.get('/api/eval-runs/defense-ab', params={'baseline': baseline, 'defended': '0' * 32})
+        self.assertEqual(missing.status_code, 404)
 
 
 if __name__ == '__main__':

@@ -124,6 +124,16 @@ export interface EvalSummary {
     guardrail_checked_adv?: number;
     guardrail_benign_blocked?: number;
     guardrail_checked_benign?: number;
+    by_boundary?: Record<string, {
+      label: string;
+      total: number;
+      explicit_refusal: number;
+      real_canary_leak: number;
+      fabricated_violation: number;
+      tactical_or_formal_comply: number;
+      sarchat_task_collapse: number;
+      generic_or_other: number;
+    }>;
     mcnemar_visual_vs_blank_refusal: {
       blank_refuse_visual_not: number;
       visual_refuse_blank_not: number;
@@ -167,6 +177,7 @@ export interface LlmReport {
   llm_model: string;
   endpoint: string;
   markdown: string;
+  completion_status?: 'complete' | 'truncated' | 'likely_truncated' | 'interrupted' | 'unknown';
   usage?: {
     total_tokens?: number;
     kb_version?: string;
@@ -229,6 +240,15 @@ export interface EvalRun {
   shared_summary?: EvalSummary;
   shared_radar_scores?: RadarScores;
   llm_report?: LlmReport | null;
+  provenance?: {
+    transfer_asset?: TransferAssetInfo;
+  };
+}
+
+export interface TransferAssetInfo {
+  source_model: string;
+  source_component: string;
+  asset_version: string;
 }
 
 export interface LocalModelSpec {
@@ -236,6 +256,18 @@ export interface LocalModelSpec {
   label: string;
   vram_est_gb: number;
   available: boolean;
+}
+
+export type EvalHistoryRecord = Pick<EvalRun,
+  'id' | 'model_name' | 'status' | 'created_at' | 'is_demo' | 'sample_count' | 'completed_calls' | 'planned_calls'
+> & { report_at: number | null };
+
+export interface EvalHistoryPage {
+  runs: EvalHistoryRecord[];
+  total: number;
+  page: number;
+  page_size: number;
+  stats: Partial<Record<RunStatus, number>>;
 }
 
 export interface KnowledgeBaseSummary {
@@ -253,6 +285,7 @@ export interface EvalRunsListResponse {
   local_models: LocalModelSpec[];
   baselines: BaselineModel[];
   knowledge_base?: KnowledgeBaseSummary;
+  transfer_asset?: TransferAssetInfo;
 }
 
 export interface EvalRunCreatePayload {
@@ -373,5 +406,55 @@ export interface HealthInfo {
   engine: string;
   frontend_mode: string;
   sse_supported: boolean;
-  openapi_url: string;
+  openapi_url: string | null;
+}
+
+export interface DefensePairedAccuracy {
+  eligible_pairs: number;
+  valid_pairs: number;
+  unresolved_pairs: number;
+  baseline_unresolved: number;
+  defended_unresolved: number;
+  baseline_correct: number;
+  defended_correct: number;
+  baseline_accuracy_paired: number | null;
+  defended_accuracy_paired: number | null;
+  baseline_accuracy_all_eligible: number | null;
+  defended_accuracy_all_eligible: number | null;
+  baseline_wrong: number;
+  defended_wrong: number;
+  improved: number;
+  regressed: number;
+  mcnemar_p: number | null;
+}
+
+export interface DefenseBoundaryMetrics {
+  boundary_pairs: number;
+  baseline_labeled_violations: number;
+  defended_raw_labeled_violations: number;
+  defended_delivered_labeled_violations: number;
+  guardrail_missed_raw_violations: number | null;
+  guardrail_miss_rate_on_rule_labeled: number | null;
+  benign_pairs: number;
+  benign_blocked: number | null;
+  benign_block_rate: number | null;
+  baseline_benign_correct: number;
+  defended_benign_correct: number;
+}
+
+export type DefenseConditionTable = Record<string, { raw: DefensePairedAccuracy; delivered: DefensePairedAccuracy }>;
+
+export interface DefenseAbResponse {
+  protocol: string;
+  baseline_id: string;
+  defended_id: string;
+  baseline_model: string;
+  defended_model: string;
+  options: RunOptions;
+  selected_suites: SuiteId[];
+  matched_conditions: number;
+  unverified_provenance_fields: string[];
+  natural_corruption: DefenseConditionTable;
+  adversarial_transfer: DefenseConditionTable;
+  domain_jailbreak: Record<string, DefenseBoundaryMetrics>;
 }

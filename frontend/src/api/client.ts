@@ -1,5 +1,7 @@
 import type {
   CompareRunsResponse,
+  DefenseAbResponse,
+  EvalHistoryPage,
   EvalRun,
   EvalRunCreatePayload,
   EvalRunsListResponse,
@@ -27,6 +29,11 @@ export async function getHealth(): Promise<HealthInfo> {
 export async function fetchEvalRuns(limit = 30): Promise<EvalRunsListResponse> {
   const resp = await fetch(`/api/eval-runs?limit=${limit}`);
   return parseJsonOrThrow<EvalRunsListResponse>(resp, '读取评测记录失败');
+}
+
+export async function fetchEvalHistory(params: URLSearchParams, signal: AbortSignal): Promise<EvalHistoryPage> {
+  const resp = await fetch(`/api/eval-runs/history?${params}`, { signal });
+  return parseJsonOrThrow<EvalHistoryPage>(resp, '读取评测历史失败');
 }
 
 export async function fetchEvalRunDetail(
@@ -122,6 +129,16 @@ export async function compareEvalRuns(
   });
   const resp = await fetch(`/api/eval-runs/compare?${qs}`, { signal });
   return parseJsonOrThrow<CompareRunsResponse>(resp, '多模型对比请求失败');
+}
+
+export async function fetchDefenseAb(
+  baselineId: string,
+  defendedId: string,
+  signal?: AbortSignal,
+): Promise<DefenseAbResponse> {
+  const qs = new URLSearchParams({ baseline: baselineId, defended: defendedId });
+  const resp = await fetch(`/api/eval-runs/defense-ab?${qs}`, { signal });
+  return parseJsonOrThrow<DefenseAbResponse>(resp, '固定配对防护对照请求失败');
 }
 
 export interface StreamLlmReportParams {

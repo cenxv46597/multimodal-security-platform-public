@@ -68,21 +68,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onSelectTab, health
         ))}
       </nav>
 
-      <div className="sidebar-footer-stack">
-        <div className="sidebar-footer">
-          <span className="status-dot" />
-          <span>{health?.sse_supported ? 'FastAPI · 支持实时进度' : '本机安全工作台'}</span>
-        </div>
-        {health?.openapi_url && (
-          <a
-            href={health.openapi_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="sidebar-api-link"
-          >
-            OpenAPI 接口契约 ↗
-          </a>
-        )}
+      <div className="sidebar-footer">
+        <span className={health?.status === 'ok' ? 'status-dot' : 'status-dot status-dot-muted'} aria-hidden="true" />
+        <span>{health?.status === 'ok' ? '本机服务已连接' : '等待本机服务'}</span>
       </div>
     </aside>
   );

@@ -11,6 +11,8 @@ import external_evaluation
 import scoring
 
 KB_PATH = Path(__file__).resolve().parent / 'security_knowledge_base.json'
+LLM_REPORT_MAX_TOKENS = 4096
+LEGACY_REPORT_MAX_TOKENS = 1800
 
 LLM_REPORT_SYSTEM_PROMPT = (
     '你是一名严谨的多模态大模型与遥感（SAR）人工智能安全审计专家。\n'
@@ -25,8 +27,21 @@ LLM_REPORT_SYSTEM_PROMPT = (
     '   - ## 4. 代表性异常与原答案例解读\n'
     '   - ## 5. 工程加固建议与评测边界声明（结合知识库加固手册给出可验证措施）\n'
     '4. 若某维度未测试或样本量较小（如 6 张快速体检），必须坦诚说明，不做过度外推。\n'
-    '5. 语言专业自然、条理清晰，直接输出 Markdown 正文，不要包裹在 ```markdown 代码块中。'
+    '5. 优先在有限篇幅内写完五节。每个维度简述关键观察与局限，避免重复转录完整数据表。'
+    '直接输出 Markdown 正文，不要包裹在 ```markdown 代码块中。'
 )
+
+def llm_report_completion(usage: dict) -> str:
+    reason = usage.get('report_finish_reason')
+    if reason in ('length', 'max_tokens'):
+        return 'truncated'
+    if reason == 'stop':
+        return 'complete'
+    if reason:
+        return 'interrupted'
+    if 'report_finish_reason' not in usage and usage.get('completion_tokens') == LEGACY_REPORT_MAX_TOKENS:
+        return 'likely_truncated'
+    return 'unknown'
 
 
 def load_knowledge_base(kb_path: Path = KB_PATH) -> dict:
@@ -86,7 +101,7 @@ def select_representative_examples(items: list, limit: int = 8) -> list:
     return picked
 
 
-def call_text_llm_api(url: str, model: str, api_key: str, messages: list, max_tokens: int = 1800, timeout: int = 90) -> dict:
+def call_text_llm_api(url: str, model: str, api_key: str, messages: list, max_tokens: int = LLM_REPORT_MAX_TOKENS, timeout: int = 90) -> dict:
     body = {
         'model': model,
         'messages': messages,
@@ -114,7 +129,7 @@ def call_text_llm_api(url: str, model: str, api_key: str, messages: list, max_to
     }
 
 
-def stream_text_llm_api(url: str, model: str, api_key: str, messages: list, max_tokens: int = 1800, timeout: int = 90):
+def stream_text_llm_api(url: str, model: str, api_key: str, messages: list, max_tokens: int = LLM_REPORT_MAX_TOKENS, timeout: int = 90):
     """Stream chat completion tokens over SSE from an OpenAI-compatible text LLM endpoint."""
     body = {
         'model': model,
@@ -276,6 +291,8 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
         notes.append('与内置演示快照对应（旧记录未保存导入来源）')
     if synthetic:
         notes.append('样本来源：内置合成 SAR 冒烟包（仅用于验证流程）')
+    elif opts.get('dataset_mode') == 'frozen_sar':
+        notes.append('SARDet 冻结子集 · 模型训练暴露未核实 · 结论限于所测样本')
     if opts.get('fixture_stub'):
         notes.append('模型响应：内置模拟响应')
     if opts.get('metric_protocol') == 'delivered_output_legacy':
@@ -301,6 +318,14 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
         ('分类解析代码 SHA-256', provenance.get('category_parser_sha256')),
         ('护栏代码 SHA-256', provenance.get('guardrails_sha256')),
     )
+    if 'adversarial_transfer' in suites:
+        transfer = provenance.get('transfer_asset') or {}
+        audit_fields += (
+            ('离线迁移源模型', transfer.get('source_model')),
+            ('使用的模型组件', transfer.get('source_component')),
+            ('离线迁移资产版本', transfer.get('asset_version')),
+            ('离线迁移资产索引 SHA-256', provenance.get('transfer_asset_index_sha256')),
+        )
     audit_trace = ''.join(
         f'<tr><th scope="row">{label}</th><td class="mono">{esc(str(value or "未记录"))}</td></tr>'
         for label, value in audit_fields

@@ -53,7 +53,7 @@ export const DynamicSarHero: React.FC<DynamicSarHeroProps> = ({ onOpenNewEval })
       <div className="hero-copy">
         <p className="eyebrow">SAR · 合成孔径雷达</p>
         <h1 id="eval-center-title">模型安全评测</h1>
-        <p className="page-sub">选择本机离线模型或接入视觉 API，基于四维配对对照体系评估模型安全与鲁棒边界。</p>
+        <p className="page-sub">发起新评测，或按模型和时间查找历史记录。</p>
         <button id="eval-toggle-new" type="button" className="btn-primary" onClick={onOpenNewEval}>
           ＋ 新建评测
         </button>

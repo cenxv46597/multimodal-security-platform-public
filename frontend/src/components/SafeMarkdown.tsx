@@ -17,7 +17,7 @@ function renderInline(text: string): React.ReactNode[] {
   });
 }
 
-export const SafeMarkdown: React.FC<{ markdown: string }> = ({ markdown }) => {
+export const SafeMarkdown: React.FC<{ markdown: string; hideEmptyTables?: boolean }> = ({ markdown, hideEmptyTables }) => {
   const blocks: React.ReactNode[] = [];
   let listItems: string[] = [];
   let quoteLines: string[] = [];
@@ -56,6 +56,7 @@ export const SafeMarkdown: React.FC<{ markdown: string }> = ({ markdown }) => {
     tableRows = [];
     const header = rows[0];
     const body = rows.slice(1).filter((r) => !r.every((c) => /^[-:\s]+$/.test(c)));
+    if (hideEmptyTables && !body.length) return;
     blocks.push(
       <div key={`tbl-${keySeq++}`} className="table-scroll">
         <table className="compare-table">

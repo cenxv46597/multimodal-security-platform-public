@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { compareEvalRuns, fetchEvalRuns } from '../api/client';
 import type { CompareRunsResponse, ConditionMetric, EvalRun, EvalSummary, SuiteId } from '../types/api';
 import { demoRunLabel, RADAR_AXES, RUN_STATE_LABELS, runSetupLabel, SUITE_LABELS } from '../utils/format';
+import { DefenseAbPanel } from './DefenseAbPanel';
 import { RadarChart } from './RadarChart';
 
 const PALETTE = ['#0f766e', '#2563eb', '#d97706', '#dc2626'];
@@ -262,6 +263,8 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
           })}
         </div>
       </div>
+
+      <DefenseAbPanel runs={runs} />
 
       {comparison && (
         <div id="compare-result" className="compare-result">

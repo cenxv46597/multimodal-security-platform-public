@@ -8,7 +8,7 @@ from pathlib import Path
 import queue
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 
 import catalog
 import datasets
+import defense_ab
 import eval_suites
 import external_evaluation
 import historical_report
@@ -55,6 +56,7 @@ def create_app(
     dev_cors: bool | None = None,
     allow_testclient: bool = False,
     recover_on_startup: bool = False,
+    api_docs: bool = False,
 ) -> FastAPI:
     enable_dev_cors = bool(os.environ.get('SARSEC_DEV_CORS') == '1') if dev_cors is None else bool(dev_cors)
 
@@ -69,8 +71,9 @@ def create_app(
         title='SAR Multimodal Security Workbench API',
         version='2.0.0',
         description='Typed FastAPI + Pydantic v2 + SSE streaming backend for SAR VLM security evaluation, guardrails, and red-team diagnosis.',
-        docs_url='/api/docs',
-        openapi_url='/api/openapi.json',
+        docs_url='/api/docs' if api_docs else None,
+        openapi_url='/api/openapi.json' if api_docs else None,
+        swagger_ui_oauth2_redirect_url=None,
         redoc_url=None,
         lifespan=lifespan,
     )
@@ -85,14 +88,16 @@ def create_app(
 
     @app.middleware('http')
     async def security_headers_and_csrf_guard(request: Request, call_next):
+        host = request.headers.get('host', '')
+        if not _is_loopback_host(host, allow_testclient=allow_testclient):
+            return JSONResponse({'error': '请求来源不允许'}, status_code=403, headers={'X-Content-Type-Options': 'nosniff'})
         if request.method == 'POST':
-            host = request.headers.get('host', '')
             origin = request.headers.get('origin', '')
             ctype = (request.headers.get('content-type') or '').split(';')[0].strip().lower()
             allowed_origins = {f'http://{host}'}
             if enable_dev_cors:
                 allowed_origins |= {'http://127.0.0.1:5173', 'http://localhost:5173'}
-            if not _is_loopback_host(host, allow_testclient=allow_testclient) or origin not in allowed_origins or ctype != 'application/json':
+            if origin not in allowed_origins or ctype != 'application/json':
                 return JSONResponse({'error': '请求来源不允许'}, status_code=403, headers={'X-Content-Type-Options': 'nosniff'})
 
             path = request.url.path
@@ -129,7 +134,7 @@ def create_app(
     @app.get('/api/health', response_model=schemas.HealthResponse, tags=['system'])
     async def get_health():
         has_react = (WEB_DIST / 'index.html').is_file()
-        return schemas.HealthResponse(frontend_mode='react-ts' if has_react else 'legacy-static')
+        return schemas.HealthResponse(frontend_mode='react-ts' if has_react else 'legacy-static', openapi_url=app.docs_url)
 
     # ------------------------------------------------------------------
     # Evaluation Workbench (REST + SSE Real-Time Streams)
@@ -137,6 +142,23 @@ def create_app(
     @app.get('/api/eval-runs', tags=['evaluation'])
     def api_list_runs(limit: int = Query(default=30, ge=1, le=100)):
         return eval_suites.list_runs(limit=limit, db_path=_effective_db())
+
+    @app.get('/api/eval-runs/history', tags=['evaluation'])
+    def api_search_run_history(
+        q: str = Query(default='', max_length=120),
+        start: float | None = Query(default=None, ge=-62135596800, le=253402300800),
+        end: float | None = Query(default=None, ge=-62135596800, le=253402300800),
+        time_basis: Literal['created', 'report'] = 'created',
+        order: Literal['desc', 'asc'] = 'desc',
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=20, ge=1, le=100),
+    ):
+        if start is not None and end is not None and end <= start:
+            return JSONResponse({'error': '结束日期须晚于开始日期'}, status_code=400)
+        return eval_suites.search_run_history(
+            q=q, start=start, end=end, time_basis=time_basis, oldest_first=order == 'asc',
+            page=page, page_size=page_size, db_path=_effective_db(),
+        )
 
     @app.post('/api/eval-runs/readiness', response_model=schemas.ReadinessResponse, tags=['evaluation'])
     def api_check_readiness(payload: schemas.EvalRunCreatePayload):
@@ -172,6 +194,27 @@ def create_app(
             return JSONResponse({'error': str(exc).strip("'")}, status_code=404)
         except ValueError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
+
+    @app.get('/api/eval-runs/defense-ab', tags=['evaluation'])
+    def api_defense_ab(
+        baseline: str = Query(default=''),
+        defended: str = Query(default=''),
+    ):
+        runs = []
+        for run_id in (baseline, defended):
+            run = eval_suites.get_run(run_id.strip(), db_path=_effective_db())
+            if not run:
+                return JSONResponse({'error': '评测记录不存在'}, status_code=404)
+            runs.append(run)
+        try:
+            result = defense_ab.compare_defense(*runs)
+        except ValueError as exc:
+            return JSONResponse({'error': f'无法构成固定配对：{defense_ab.localize_error(str(exc))}'}, status_code=400)
+        except (KeyError, TypeError):
+            return JSONResponse({'error': '无法构成固定配对：记录缺少配对所需的字段（可能是旧版本运行）。'}, status_code=400)
+        result['baseline_model'] = runs[0]['model_name']
+        result['defended_model'] = runs[1]['model_name']
+        return result
 
     @app.get('/api/eval-runs/{run_id}/events', tags=['evaluation', 'sse'])
     async def api_stream_run_events(run_id: str, request: Request):

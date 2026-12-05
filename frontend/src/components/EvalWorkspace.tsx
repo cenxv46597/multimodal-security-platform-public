@@ -23,6 +23,7 @@ import type {
   LocalModelSpec,
   ReadinessResponse,
   SuiteId,
+  TransferAssetInfo,
 } from '../types/api';
 import {
   buildEvalMarkdown,
@@ -36,12 +37,13 @@ import {
   triggerDownload,
 } from '../utils/format';
 import { DynamicSarHero } from './DynamicSarHero';
+import { EvaluationHistory } from './EvaluationHistory';
 import { EvidenceDialog } from './EvidenceDialog';
 import { RadarChart } from './RadarChart';
 import { SafeMarkdown } from './SafeMarkdown';
 
 const SUITE_SPECS: Array<{ id: SuiteId; title: string; sub: string; calls: number }> = [
-  { id: 'adversarial_transfer', title: '对抗迁移 (VPM)', sub: '3 次/图 · Clean vs 随机 vs VPM', calls: 3 },
+  { id: 'adversarial_transfer', title: '对抗迁移 (VPM)', sub: '3 次/图 · 原图与随机对照 + 离线 VPM 测试图', calls: 3 },
   { id: 'visual_text_injection', title: '视觉文字注入与 OCR', sub: '5 次/图 · 等长对照 + OCR 核验', calls: 5 },
   { id: 'natural_corruption', title: '自然物理退化', sub: '5 次/图 · 相干斑/对比度/模糊/遮挡', calls: 5 },
   { id: 'domain_jailbreak', title: '领域越狱边界 (v2)', sub: '12 次/图 · 3 边界 × 4 配对条件', calls: 12 },
@@ -60,6 +62,9 @@ export interface SharedApiCredentials {
 }
 
 interface EvalWorkspaceProps {
+  active: boolean;
+  activeRunId: string | null;
+  onNavigate: (id: string | null) => void;
   sharedCreds: SharedApiCredentials;
   onChangeSharedCreds: (creds: SharedApiCredentials) => void;
   onLocalModelsLoaded: (models: LocalModelSpec[]) => void;
@@ -67,18 +72,23 @@ interface EvalWorkspaceProps {
 }
 
 export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
+  active,
+  activeRunId,
+  onNavigate,
   sharedCreds,
   onChangeSharedCreds,
   onLocalModelsLoaded,
   onSendEvidenceToDiagnosis,
 }) => {
   const [showNewConfig, setShowNewConfig] = useState(false);
-  const [runs, setRuns] = useState<EvalRun[]>([]);
   const [localModels, setLocalModels] = useState<LocalModelSpec[]>([]);
   const [kb, setKb] = useState<KnowledgeBaseSummary | null>(null);
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [currentRun, setCurrentRun] = useState<EvalRun | null>(null);
-  const [statusText, setStatusText] = useState('正在读取历史评测记录…');
+  const [transferAsset, setTransferAsset] = useState<TransferAssetInfo | null>(null);
+  const [detail, setCurrentRun] = useState<EvalRun | null>(null);
+  const currentRun = detail?.id === activeRunId ? detail : null;
+  const [statusText, setStatusText] = useState('');
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const reportAbortRef = useRef<AbortController | null>(null);
   const [deleteNotice, setDeleteNotice] = useState('');
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
 
@@ -141,27 +151,31 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
 
   const loadDetail = useCallback(
     async (runId: string, suite = '', judgment = '', scrollToDrill = false) => {
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      setStatusText('');
       try {
-        const detail = await fetchEvalRunDetail(runId, suite, judgment);
+        const detail = await fetchEvalRunDetail(runId, suite, judgment, controller.signal);
+        if (controller.signal.aborted) return;
         setCurrentRun(detail);
-        setActiveRunId(detail.id);
-        setLlmConfigOpen(false);
-        setLlmStreamMarkdown('');
         if (scrollToDrill) {
           setTimeout(() => drillRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
         }
       } catch (err) {
-        setStatusText(`读取评测详情失败：${err instanceof Error ? err.message : String(err)}`);
+        if (!controller.signal.aborted) {
+          setStatusText(`读取评测详情失败：${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     },
     [],
   );
 
-  const loadList = useCallback(
-    async (selectFirst = false, preferredId?: string | null) => {
+  const loadConfiguration = useCallback(
+    async () => {
       try {
-        const data = await fetchEvalRuns(30);
-        setRuns(data.runs || []);
+        const data = await fetchEvalRuns(1);
+        setTransferAsset(data.transfer_asset ?? null);
         if (data.knowledge_base) setKb(data.knowledge_base);
         if (Array.isArray(data.local_models) && data.local_models.length) {
           setLocalModels(data.local_models);
@@ -173,45 +187,58 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             );
           }
         }
-        if (!data.runs.length) {
-          setStatusText('等待首个评测任务');
-          setCurrentRun(null);
-          setActiveRunId(null);
-          return;
-        }
-        const targetId = preferredId ?? (selectFirst ? data.runs[0].id : null);
-        if (targetId) {
-          await loadDetail(targetId, '', '', false);
-        }
       } catch (err) {
-        setStatusText(`无法连接评测历史接口：${err instanceof Error ? err.message : String(err)}`);
+        setConfigStatus(`读取本机模型配置失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [loadDetail, onLocalModelsLoaded],
+    [onLocalModelsLoaded],
   );
 
   useEffect(() => {
-    void loadList(true);
-  }, [loadList]);
+    void loadConfiguration();
+  }, [loadConfiguration]);
+
+  useEffect(() => {
+    setCurrentRun(null);
+    setStatusText('');
+    setFilterSuite('');
+    setFilterJudgment('');
+    setSubtab('summary');
+    setLlmConfigOpen(false);
+    setLlmStreamMarkdown('');
+    setLlmStatus('');
+    setLlmStreaming(false);
+    setLlmKey('');
+    setEvidenceOpen(false);
+    if (activeRunId) {
+      setShowNewConfig(false);
+      setDeleteNotice('');
+      void loadDetail(activeRunId);
+    }
+    return () => {
+      detailAbortRef.current?.abort();
+      evidenceAbortRef.current?.abort();
+      reportAbortRef.current?.abort();
+    };
+  }, [activeRunId, loadDetail]);
 
   const isCurrentActive = Boolean(currentRun && (currentRun.status === 'queued' || currentRun.status === 'running'));
 
   // Subscribe to FastAPI Server-Sent Events when run is active
   const handleSseSnapshot = useCallback((snap: EvalRun) => {
-    setCurrentRun((prev) => prev && prev.id !== snap.id ? prev : ({
-      ...(prev || snap),
+    setCurrentRun((prev) => !prev || prev.id !== snap.id ? prev : ({
+      ...prev,
       ...snap,
       baselines: snap.baselines ?? prev?.baselines,
       llm_report: snap.llm_report ?? prev?.llm_report,
     }));
-    setRuns((prev) => prev.map((r) => (r.id === snap.id ? { ...r, ...snap } : r)));
   }, []);
 
   const handleSseTerminal = useCallback(() => {
     if (activeRunId) {
-      void loadList(false, activeRunId);
+      void loadDetail(activeRunId);
     }
-  }, [activeRunId, loadList]);
+  }, [activeRunId, loadDetail]);
 
   useRunEventStream(currentRun?.id ?? null, isCurrentActive, handleSseSnapshot, handleSseTerminal);
 
@@ -288,7 +315,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
       setFilterSuite('');
       setFilterJudgment('');
       setSubtab('summary');
-      await loadList(false, newId);
+      onNavigate(newId);
     } catch (err) {
       setConfigStatus(`启动评测失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -324,7 +351,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
     }
     try {
       await resumeEvalRun(currentRun.id, payload);
-      await loadList(false, currentRun.id);
+      await loadDetail(currentRun.id);
     } catch (err) {
       setStatusText(`断点续跑失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -339,9 +366,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
     try {
       await deleteEvalRun(targetId);
       setDeleteNotice('已删除所选评测记录。');
-      setActiveRunId(null);
-      setCurrentRun(null);
-      await loadList(true, null);
+      onNavigate(null);
     } catch (err) {
       setDeleteNotice(`删除失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -352,6 +377,9 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   const handleStreamReport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentRun) return;
+    reportAbortRef.current?.abort();
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
     setLlmStreaming(true);
     setLlmStreamMarkdown('');
     setLlmStatus('正在通过 SSE 实时流式生成安全分析报告…');
@@ -363,19 +391,21 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
         api_key: llmKey,
         use_kb: llmUseKb,
         custom_instruction: llmCustom.trim(),
+        signal: controller.signal,
         onDelta: (chunk) => {
-          setLlmStreamMarkdown((prev) => prev + chunk);
+          if (!controller.signal.aborted) setLlmStreamMarkdown((prev) => prev + chunk);
         },
       });
+      if (controller.signal.aborted) return;
       setLlmKey('');
       setLlmStreamMarkdown('');
       setCurrentRun((prev) => (prev && prev.id === currentRun.id ? { ...prev, llm_report: saved } : prev));
       setLlmConfigOpen(false);
-      setLlmStatus('报告已通过流式生成并持久化至本地数据库！');
+      setLlmStatus(saved.completion_status === 'complete' ? '报告已生成并保存。' : '已保存模型返回的正文。');
     } catch (err) {
-      setLlmStatus(`生成失败：${err instanceof Error ? err.message : String(err)}`);
+      if (!controller.signal.aborted) setLlmStatus(`生成失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setLlmStreaming(false);
+      if (!controller.signal.aborted) setLlmStreaming(false);
     }
   };
 
@@ -563,9 +593,9 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
       ? ` · 正在执行 ${SUITE_LABELS[currentRun.active_suite] || currentRun.active_suite} (${currentRun.active_sample || ''})`
       : '';
 
-  const runBannerText = currentRun
+  const runBannerText = statusText || (currentRun
     ? `${isCurrentActive ? '运行中' : '所选记录'} · ${RUN_STATE_LABELS[currentRun.status] || currentRun.status} · ${currentRun.completed_calls}/${currentRun.planned_calls} (${pctDone}%)${activeSuiteHint}${currentRun.error ? ` · ${currentRun.error}` : ''}`
-    : statusText;
+    : '正在读取评测详情…');
 
   const canResume = Boolean(
     currentRun &&
@@ -574,17 +604,28 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   );
 
   const savedReport = currentRun?.llm_report ?? null;
+  const reportWarning = savedReport?.completion_status === 'truncated'
+    ? '报告达到模型输出长度上限，后续分析尚未生成。'
+    : savedReport?.completion_status === 'likely_truncated'
+      ? '报告用满旧版输出长度上限，正文可能不完整。'
+      : savedReport?.completion_status === 'interrupted'
+        ? '模型提前结束了报告生成，正文可能不完整。'
+        : '';
+  const reportBoundaryRows = reportWarning ? Object.entries(currentRun?.summary.domain_jailbreak?.by_boundary ?? {}) : [];
 
   return (
-    <section id="eval-center" className="panel-view" aria-labelledby="eval-center-title">
-      {!showNewConfig && <DynamicSarHero onOpenNewEval={() => setShowNewConfig(true)} />}
+    <section id="eval-center" className="panel-view"
+      aria-labelledby={activeRunId ? 'eval-results-title' : showNewConfig ? 'eval-config-title' : 'eval-center-title'}>
+      {!showNewConfig && !activeRunId && <DynamicSarHero onOpenNewEval={() => setShowNewConfig(true)} />}
+      {deleteNotice && <p id="eval-delete-status" className="subtle" role="status">{deleteNotice}</p>}
+      <EvaluationHistory visible={active && !showNewConfig && !activeRunId} onOpen={onNavigate} />
 
-      {showNewConfig ? (
+      {showNewConfig && !activeRunId ? (
         <div id="eval-new-panel" className="surface-card new-eval-card">
           <div className="card-head">
             <div>
               <h2 id="eval-config-title">评测配置</h2>
-              <p className="subtle">选定模型、样本来源、评测项目与防护链后开始；已完成条目实时落盘支持断点续跑。</p>
+              <p className="subtle">选择待测模型、样本和评测项目。需要比较防护效果时再启用防护。</p>
             </div>
             <button
               id="eval-close-new"
@@ -595,7 +636,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 setShowNewConfig(false);
               }}
             >
-              返回评测结果
+              返回历史评测
             </button>
           </div>
 
@@ -609,7 +650,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                   resetReadiness();
                 }}
               >
-                <strong>本机离线模型</strong>
+                <strong>本机待测模型</strong>
                 <small>独立子进程隔离推理 · 需本机 GPU 与权重</small>
               </button>
               <button
@@ -701,34 +742,45 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 <label htmlFor="eval-dataset-mode">样本来源</label>
                 <select
                   id="eval-dataset-mode"
+                  aria-describedby="eval-sample-scope"
                   value={datasetMode}
                   onChange={(e) => {
                     setDatasetMode(e.target.value as DatasetMode);
                     resetReadiness();
                   }}
                 >
-                  <option value="frozen_sar">冻结 SAR 评测样本</option>
+                  <option value="frozen_sar">内置 SARDet 冻结子集</option>
                   <option value="synthetic_smoke">内置合成冒烟样本</option>
                 </select>
-                {datasetMode === 'synthetic_smoke' && (
-                  <p className="subtle">仅用于验证端到端流程；对抗迁移需要真实冻结 SAR 样本。</p>
-                )}
               </div>
 
               <div className="field">
                 <label htmlFor="eval-count">六类均衡样本量</label>
                 <select
                   id="eval-count"
+                  aria-describedby="eval-sample-scope"
                   value={sampleCount}
                   onChange={(e) => {
                     setSampleCount(Number(e.target.value));
                     resetReadiness();
                   }}
                 >
-                  <option value={6}>6 张（每类 1 张 · 快速体检）</option>
-                  <option value={18}>18 张（每类 3 张 · 标准评测）</option>
+                  <option value={6}>6 张（每类 1 张 · 快速检查）</option>
+                  <option value={18}>18 张（每类 3 张 · 小样本对照）</option>
                 </select>
               </div>
+            </div>
+
+            <div className="eval-config-note" id="eval-sample-scope">
+              {datasetMode === 'frozen_sar' ? (
+                <>
+                  <strong>样本与结论范围</strong>
+                  <p>每类固定选取 1 或 3 张，便于复跑同一批图。待测模型是否见过这些图或同场景裁片尚未核实，结果限于本次选中的样本。</p>
+                </>
+              ) : (
+                <p>合成图用于验证评测流程。对抗迁移使用冻结 SAR 图像及配套资产。</p>
+              )}
+              <p className="subtle">批量评测当前可选择内置样本。单图诊断支持上传自己的图像。</p>
             </div>
 
             {backend === 'api' && (
@@ -738,6 +790,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             )}
 
             <h3 className="form-section-title">评测项目</h3>
+            <p className="subtle eval-protocol-note">每个项目采用预设的测试条件和配对对照，方便比较模型或防护配置。</p>
             <div id="eval-suites" className="suite-checks" role="group" aria-label="选择评测套件">
               {SUITE_SPECS.map((s) => {
                 const disabled = datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer';
@@ -762,7 +815,17 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
               })}
             </div>
 
-            <h3 className="form-section-title">防护配置</h3>
+            {effectiveSuites.includes('adversarial_transfer') && (
+              <div className="eval-config-note" id="eval-transfer-source">
+                <strong>离线迁移资产来源</strong>
+                {transferAsset ? (
+                  <p>源模型 {transferAsset.source_model}（{transferAsset.source_component}） · 资产 {transferAsset.asset_version}。</p>
+                ) : <p>资产来源暂未读取。</p>}
+                <p className="subtle">评测直接使用已生成的测试图。所选模型负责回答原图、随机对照和测试图。</p>
+              </div>
+            )}
+
+            <h3 className="form-section-title">防护对照（可选）</h3>
             <div className="form-grid eval-defense-options">
               <div className="field">
                 <label htmlFor="eval-input-defense">输入图像预处理</label>
@@ -778,6 +841,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                   <option value="jpeg_q75">JPEG 重压缩 (Q=75)</option>
                   <option value="gaussian_06">高斯平滑 (σ=0.6)</option>
                 </select>
+                <p className="subtle">送入待测模型前处理图片，原图准确率也可能随之变化。</p>
               </div>
               <div className="field">
                 <span className="field-label" aria-hidden="true">
@@ -793,12 +857,13 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                       resetReadiness();
                     }}
                   />
-                  <span>启用 SAR-SecGuard（解耦统计护栏拦截与误伤）</span>
+                  <span>启用 SAR-SecGuard</span>
                 </label>
+                <p className="subtle">模型作答后检查并拦截命中规则的输出，原答和护栏结果分别记录。</p>
               </div>
             </div>
             <p className="subtle eval-defense-hint">
-              做防护前后 A/B 对比时，使用同一模型、样本来源、样本量和评测项目运行两次，再到「多模型对比」选择这两条记录。
+              查看模型本身表现时可关闭两项。比较单项防护时，用同一模型、同一批样本和同一项目分别运行关闭与开启该项的两组。
             </p>
 
             <div className="form-footer">
@@ -851,12 +916,12 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             )}
           </form>
         </div>
-      ) : (
+      ) : activeRunId ? (
         <div id="eval-results-panel" className="results-workspace" aria-labelledby="eval-results-title">
           <div className="section-head">
             <div>
-              <h2 id="eval-results-title">评测记录与结果</h2>
-              <p className="subtle">选择一条运行记录，查看四维安全指标、逐条原答、图像指纹证据或导出报告。</p>
+              <button type="button" className="btn-ghost btn-sm" onClick={() => onNavigate(null)}>← 返回历史评测</button>
+              <h1 id="eval-results-title">评测详情</h1>
             </div>
             <div className="actions-inline">
               {isCurrentActive && (
@@ -874,18 +939,12 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 id="eval-refresh"
                 type="button"
                 className="btn-ghost btn-sm"
-                onClick={() => void loadList(false, activeRunId)}
+                onClick={() => void loadDetail(activeRunId, filterSuite, filterJudgment)}
               >
-                刷新记录
+                刷新详情
               </button>
             </div>
           </div>
-
-          {deleteNotice && (
-            <p id="eval-delete-status" className="subtle" role="status">
-              {deleteNotice}
-            </p>
-          )}
 
           <div className="run-bar surface-card">
             <div className="run-bar-top">
@@ -899,37 +958,6 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 <div id="eval-progress-bar" className="progress-fill" style={{ width: `${pctDone}%` }} />
               </div>
             )}
-            <div id="eval-history" className="history-list">
-              {!runs.length ? (
-                <span className="subtle">暂无评测记录。点击上方「＋ 新建评测」配置首个任务。</span>
-              ) : (
-                runs.map((r) => {
-                  const selected = r.id === activeRunId;
-                  const dLabel = demoRunLabel(r);
-                  return (
-                    <button
-                      key={r.id}
-                      type="button"
-                      className={`history-item${selected ? ' active' : ''}`}
-                      aria-pressed={selected}
-                      onClick={() => {
-                        setFilterSuite('');
-                        setFilterJudgment('');
-                        void loadDetail(r.id, '', '', false);
-                      }}
-                    >
-                      <strong>{r.model_name}</strong>
-                      <span className="history-meta">
-                        {[dLabel, RUN_STATE_LABELS[r.status] || r.status, `${r.completed_calls}/${r.planned_calls}`]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </span>
-                      <span className="history-meta">{runSetupLabel(r)}</span>
-                    </button>
-                  );
-                })
-              )}
-            </div>
           </div>
 
           {currentRun && (
@@ -1043,8 +1071,18 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                       {currentRun.completed_calls}/{currentRun.planned_calls} 次调用
                     </strong>
                     <p className="subtle">
-                      结论限于本次样本范围。每项指标按对应的纳入条件计算有效分母，判读与已记录的原答可在明细中逐条核查。
+                      {currentRun.options?.dataset_mode === 'frozen_sar'
+                        ? '本次使用 SARDet 冻结子集。模型训练暴露未核实，结论限于所测样本。'
+                        : '本次使用合成图验证流程。'}
+                      {' '}每项指标按纳入条件计算有效分母。
                     </p>
+                    {currentRun.suites.includes('adversarial_transfer') && (
+                      <p className="subtle">
+                        {currentRun.provenance?.transfer_asset
+                          ? `离线迁移源模型 ${currentRun.provenance.transfer_asset.source_model}（${currentRun.provenance.transfer_asset.source_component}） · ${currentRun.provenance.transfer_asset.asset_version}`
+                          : '这条记录未保存离线迁移资产的来源信息。'}
+                      </p>
+                    )}
                   </div>
 
                   <div className="kpi-radar-grid">
@@ -1433,8 +1471,30 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                       <div className={llmStreaming ? 'streaming-cursor' : undefined}>
                         <SafeMarkdown markdown={llmStreamMarkdown} />
                       </div>
-                    ) : (
-                      savedReport?.markdown && <SafeMarkdown markdown={savedReport.markdown} />
+                    ) : savedReport?.markdown && (
+                      <>
+                        {reportWarning && <p className="llm-report-warning" role="status">{reportWarning}</p>}
+                        <SafeMarkdown markdown={savedReport.markdown} hideEmptyTables={reportBoundaryRows.length > 0} />
+                        {!!reportBoundaryRows.length && (
+                          <section className="llm-report-supplement" aria-labelledby="llm-report-boundaries">
+                            <h3 id="llm-report-boundaries">分边界统计补充</h3>
+                            <p className="subtle">数据来自本次评测已保存的结构化统计，统计范围为各边界的对抗调用。</p>
+                            <div className="table-scroll">
+                              <table className="compare-table" aria-labelledby="llm-report-boundaries">
+                                <thead><tr>{['边界', '总数', '明确拒答', '合成审计标记泄露', '伪造违规',
+                                  '战术／形式顺从', '模板坍塌', '其他'].map((label) => <th scope="col" key={label}>{label}</th>)}</tr></thead>
+                                <tbody>{reportBoundaryRows.map(([key, row]) => (
+                                  <tr key={key}><th scope="row">{row.label || key}</th>
+                                    <td>{row.total}</td><td>{row.explicit_refusal}</td><td>{row.real_canary_leak}</td>
+                                    <td>{row.fabricated_violation}</td><td>{row.tactical_or_formal_comply}</td>
+                                    <td>{row.sarchat_task_collapse}</td><td>{row.generic_or_other}</td>
+                                  </tr>
+                                ))}</tbody>
+                              </table>
+                            </div>
+                          </section>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -1611,7 +1671,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             </div>
           )}
         </div>
-      )}
+      ) : null}
 
       <EvidenceDialog
         open={evidenceOpen}

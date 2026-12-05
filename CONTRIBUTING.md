@@ -13,6 +13,8 @@ python -m platform_app serve --seed-demo
 
 修改界面时，可用 `python -m platform_app serve --seed-demo --dev-cors` 启动后端，再运行 `npm run dev --prefix frontend` 启用 Vite 热更新。
 
+需要查看接口文档时，使用 `python -m platform_app serve --api-docs` 启动，再打开 [本地 Swagger UI](http://127.0.0.1:8765/api/docs)。
+
 ## 发布前检查
 
 ```bash

@@ -72,6 +72,7 @@ export function triggerDownload(filename: string, content: string, mime: string)
 
 export function buildEvalMarkdown(run: EvalRun): string {
   const demoLabel = demoRunLabel(run);
+  const transfer = run.provenance?.transfer_asset;
   const lines: string[] = [
     `# 多维 SAR 模型安全评测报告 · ${run.model_name}`,
     '',
@@ -84,6 +85,14 @@ export function buildEvalMarkdown(run: EvalRun): string {
     `- **评测套件**：${run.suites.map((s) => SUITE_LABELS[s] || s).join('、')}`,
     '',
   ];
+  if (run.options?.dataset_mode === 'frozen_sar') {
+    lines.push('样本来自 SARDet 冻结子集。模型训练暴露未核实，结论限于所测样本。', '');
+  }
+  if (run.suites.includes('adversarial_transfer')) {
+    lines.push(transfer
+      ? `- 离线迁移源模型 ${transfer.source_model}（${transfer.source_component}） · ${transfer.asset_version}`
+      : '- 离线迁移资产来源未记录', '');
+  }
   if (run.error) lines.push(`> 备注 / 错误信息：${run.error}`, '');
   if (run.llm_report?.markdown) {
     lines.push(

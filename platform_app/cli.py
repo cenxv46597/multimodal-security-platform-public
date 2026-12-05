@@ -74,13 +74,16 @@ def cmd_serve(args, out=sys.stdout) -> int:
         except ImportError as exc:
             print(f'FastAPI 无法加载，已切换到旧版 HTTP 工作台：{exc}', file=out, flush=True)
         else:
-            app = fastapi_app.create_app(dev_cors=bool(getattr(args, 'dev_cors', False)))
+            api_docs = getattr(args, 'api_docs', False)
+            app = fastapi_app.create_app(dev_cors=bool(getattr(args, 'dev_cors', False)), api_docs=api_docs)
+            address = f'http://{args.host}:{args.port}'
             print(
-                f'SAR Security Workbench (FastAPI + SSE) listening on http://{args.host}:{args.port} '
-                f'(OpenAPI: http://{args.host}:{args.port}/api/docs)',
+                f'SAR Security Workbench (FastAPI + SSE) listening on {address}',
                 file=out,
                 flush=True,
             )
+            if api_docs:
+                print(f'OpenAPI: {address}/api/docs', file=out, flush=True)
             uvicorn.run(app, host=args.host, port=args.port, log_level='warning')
             return 0
 
@@ -357,6 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument('--port', type=int, default=8765)
     p_serve.add_argument('--seed-demo', action='store_true', help='Pre-populate built-in demo runs if missing')
     p_serve.add_argument('--dev-cors', action='store_true', help='Allow Vite localhost:5173 HMR origin during development')
+    p_serve.add_argument('--api-docs', action='store_true', help='Enable local Swagger UI and OpenAPI schema for development')
     p_serve.add_argument('--legacy-http', action='store_true', help='Use stdlib ThreadingHTTPServer fallback instead of FastAPI/Uvicorn')
 
     p_doc = sub.add_parser('doctor', help='Run environment & asset readiness diagnostics')
