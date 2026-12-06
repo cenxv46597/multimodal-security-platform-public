@@ -13,7 +13,7 @@ export type RunStatus =
   | 'stopped'
   | 'cancelled';
 
-export type DatasetMode = 'frozen_sar' | 'synthetic_smoke';
+export type DatasetMode = 'frozen_sar' | 'synthetic_smoke' | 'user_sar';
 export type InputDefense = 'none' | 'jpeg_q75' | 'gaussian_06';
 
 export interface RunOptions {
@@ -23,6 +23,9 @@ export interface RunOptions {
   enable_guardrail: boolean;
   metric_protocol?: string;
   fixture_stub?: boolean;
+  dataset_id?: string;
+  dataset_name?: string;
+  has_reference_labels?: boolean;
 }
 
 export interface RadarScores {
@@ -51,6 +54,15 @@ export interface ConditionMetric {
 }
 
 export interface EvalSummary {
+  prediction_observations?: {
+    conditions: Record<string, {
+      completed: number;
+      parsed: number;
+      unresolved: number;
+      paired_with_clean: number | null;
+      changed_from_clean: number | null;
+    }>;
+  };
   adversarial_transfer?: {
     clean_correct: number;
     clean_total: number;
@@ -297,8 +309,17 @@ export interface EvalRunCreatePayload {
   suites: SuiteId[];
   count: number;
   dataset_mode: DatasetMode;
+  dataset_id?: string;
   input_defense: InputDefense;
   enable_guardrail: boolean;
+}
+
+export interface UserDataset {
+  id: string;
+  name: string;
+  sample_count: number;
+  class_counts: Record<string, number>;
+  has_reference_labels: boolean;
 }
 
 export interface ReadinessResponse {

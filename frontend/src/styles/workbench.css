@@ -555,6 +555,9 @@ button {
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle);
 }
 .eval-config-note p { margin: 0; }
+.user-dataset-picker { margin: 14px 0; padding: 14px; }
+.user-dataset-picker > p { margin: 8px 0; }
+.user-dataset-import { margin-top: 12px; }
 .eval-protocol-note { margin: 0 0 8px; }
 .eval-defense-options { margin-bottom: 6px; }
 .eval-defense-options .field-label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
@@ -978,15 +981,27 @@ details summary { font-size: 13.5px; font-weight: 600; cursor: pointer; color: v
 .compare-result { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
 .compare-scope { flex: 0 1 190px; }
 .compare-result .surface-card { min-width: 0; }
-.compare-result .table-wrap { overflow-x: auto; }
-.compare-result .data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-.compare-result .data-table th, .compare-result .data-table td {
+.compare-result .table-wrap,
+#defense-ab-result .table-wrap,
+.prediction-observation .table-wrap { overflow-x: auto; }
+.compare-result .data-table,
+#defense-ab-result .data-table,
+.prediction-observation .data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.compare-result .data-table th, .compare-result .data-table td,
+#defense-ab-result .data-table th, #defense-ab-result .data-table td,
+.prediction-observation .data-table th, .prediction-observation .data-table td {
   min-width: 110px;
-  padding: 8px;
+  padding: 9px 10px;
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: top;
 }
+#defense-ab-result .data-table thead,
+.prediction-observation .data-table thead { background: var(--surface-subtle); }
+#defense-ab-result .data-table tbody th,
+.prediction-observation .data-table tbody th { font-weight: 600; }
+.prediction-observation h3 { margin: 0 0 6px; }
+.prediction-observation .table-wrap { margin: 12px 0 10px; }
 .compare-result .data-table small { display: block; margin-top: 4px; color: var(--text-muted); font-weight: 500; }
 .compare-legend { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-top: 8px; font-size: 12px; color: var(--text-secondary); }
 .compare-legend-item { display: inline-flex; align-items: center; gap: 6px; }

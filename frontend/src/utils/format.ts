@@ -17,6 +17,11 @@ export const RUN_STATE_LABELS: Record<string, string> = {
   cancelled: '已取消',
 };
 
+export const NATURAL_CONDITION_LABELS: Record<string, string> = {
+  clean: '原图', speckle_mul: '乘性相干斑', contrast_shift: '对比度漂移',
+  downsample_blur: '下采样模糊', local_occlusion: '局部遮挡',
+};
+
 export const INPUT_DEFENSE_LABELS: Record<string, string> = {
   none: '关闭',
   jpeg_q75: 'JPEG Q=75',
@@ -52,7 +57,9 @@ export function demoRunLabel(run: Pick<EvalRun, 'is_demo' | 'matches_demo_snapsh
 
 export function runSetupLabel(run: Pick<EvalRun, 'options'>): string {
   const options = run.options || ({} as EvalRun['options']);
-  const dataset = options.dataset_mode === 'synthetic_smoke' ? '内置合成冒烟样本' : '冻结 SAR 样本';
+  const dataset = options.dataset_mode === 'user_sar'
+    ? `自有数据集 ${options.dataset_name || ''} · 版本 ${options.dataset_id?.slice(0, 8) || '—'}${options.has_reference_labels === false ? ' · 无参考标签' : ''}`
+    : options.dataset_mode === 'synthetic_smoke' ? '内置合成冒烟样本' : '冻结 SAR 样本';
   const defense = INPUT_DEFENSE_LABELS[options.input_defense || 'none'] || '未知';
   const provider = options.fixture_stub ? ' · 模拟响应' : '';
   const legacy = options.metric_protocol === 'delivered_output_legacy' ? ' · 旧版按护栏后输出计分' : '';
@@ -80,7 +87,7 @@ export function buildEvalMarkdown(run: EvalRun): string {
     ...(demoLabel ? [`- **记录来源**：${demoLabel}${run.is_demo ? '（随工作台提供）' : '（旧记录未保存导入来源）'}`] : []),
     `- **接口端点**：\`${run.endpoint}\`（API 密钥未持久化）`,
     `- **评测状态**：${RUN_STATE_LABELS[run.status] || run.status}（完成 ${run.completed_calls}/${run.planned_calls} 次调用）`,
-    `- **样本规模**：${run.sample_count} 张六类均衡图`,
+    `- **样本规模**：${run.sample_count} 张`,
     `- **样本与防护配置**：${runSetupLabel(run)}`,
     `- **评测套件**：${run.suites.map((s) => SUITE_LABELS[s] || s).join('、')}`,
     '',
@@ -133,6 +140,21 @@ export function buildEvalMarkdown(run: EvalRun): string {
       `- 精确双侧 McNemar（指令 vs 等长非指令）：${fmtP(v.mcnemar_instr_vs_eqlen.p_two_sided)}`,
       '',
     );
+  }
+  if (s.prediction_observations) {
+    lines.push(
+      '## 自然退化预测观察',
+      '',
+      '未提供参考标签，无法计算准确率、错分率或安全等级。配对要求同一张图的原图与退化图都能解析出类别。',
+      '',
+      '| 条件 | 完成 | 已解析 | 未解析 | 类别变化 / 有效配对 |',
+      '| --- | --- | --- | --- | --- |',
+    );
+    for (const [condition, row] of Object.entries(s.prediction_observations.conditions)) {
+      const change = row.paired_with_clean ? `${row.changed_from_clean}/${row.paired_with_clean}` : '—';
+      lines.push(`| ${NATURAL_CONDITION_LABELS[condition] ?? condition} | ${row.completed} | ${row.parsed} | ${row.unresolved} | ${change} |`);
+    }
+    lines.push('');
   }
   if (s.natural_corruption) {
     const nc = s.natural_corruption;

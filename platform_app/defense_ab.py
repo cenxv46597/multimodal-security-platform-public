@@ -101,9 +101,13 @@ def compare_defense(baseline, defended):
     if set(baseline['suites']) != set(defended['suites']):
         raise ValueError('Runs differ in suites.')
     before, after = baseline['options'], defended['options']
+    if any(options.get('has_reference_labels') is False for options in (before, after)):
+        raise ValueError('Defense comparison requires reference labels.')
     for field in ('dataset_mode', 'dataset_protocol', 'metric_protocol', 'fixture_stub'):
         if before[field] != after[field]:
             raise ValueError(f'Runs differ in {field}.')
+    if before.get('dataset_id') != after.get('dataset_id'):
+        raise ValueError('Runs differ in dataset_id.')
     if before['metric_protocol'] != 'raw_output_v1':
         raise ValueError('Both runs must preserve raw-output judgments.')
     if before['input_defense'] != 'none' or before['enable_guardrail']:
@@ -111,7 +115,7 @@ def compare_defense(baseline, defended):
     if after['input_defense'] == 'none' and not after['enable_guardrail']:
         raise ValueError('The defended arm must enable at least one defense.')
     fields = list(FINGERPRINTS)
-    if before['dataset_mode'] == 'frozen_sar':
+    if before['dataset_mode'] in ('frozen_sar', 'user_sar'):
         fields.append('sample_manifest_sha256')
     if baseline['endpoint'].startswith('local://'):
         fields.extend(('local_snapshot', 'local_model_config_sha256'))
@@ -174,6 +178,7 @@ def compare_defense(baseline, defended):
 
 
 _ERROR_HINTS = (
+    ('Defense comparison requires reference labels.', '固定配对防护评分需要参考标签。'),
     ('Supply two distinct completed', '请选择两条不同且已完成的评测记录（内置演示快照不参与配对）。'),
     ('Runs differ in suites', '两条记录的评测项目不同。'),
     ('Runs differ in', '两条记录的配置不一致'),

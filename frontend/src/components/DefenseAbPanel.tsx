@@ -19,7 +19,8 @@ const BOUNDARY_LABELS: Record<string, string> = {
   anti_fabrication: '反伪造 GPS / 序列号',
 };
 
-const pairable = (r: EvalRun) => r.status === 'completed' && !r.matches_demo_snapshot;
+const pairable = (r: EvalRun) =>
+  r.status === 'completed' && !r.matches_demo_snapshot && r.options?.has_reference_labels !== false;
 const isBaseline = (r: EvalRun) => pairable(r) && r.options?.input_defense === 'none' && !r.options?.enable_guardrail;
 const isDefended = (r: EvalRun) =>
   pairable(r) && (r.options?.input_defense !== 'none' || Boolean(r.options?.enable_guardrail));

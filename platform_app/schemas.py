@@ -2,6 +2,7 @@
 
 from typing import Any, Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+import user_datasets
 
 
 class StrictModel(BaseModel):
@@ -24,7 +25,8 @@ class EvalRunCreatePayload(StrictModel):
     api_key: str | None = None
     suites: list[str] = Field(min_length=1)
     count: int
-    dataset_mode: Literal['frozen_sar', 'synthetic_smoke'] = 'frozen_sar'
+    dataset_mode: Literal['frozen_sar', 'synthetic_smoke', 'user_sar'] = 'frozen_sar'
+    dataset_id: str | None = Field(default=None, max_length=64)
     input_defense: Literal['none', 'jpeg_q75', 'gaussian_06'] = 'none'
     enable_guardrail: bool = False
 
@@ -36,6 +38,17 @@ class ReadinessCheckItem(BaseModel):
     label: str
     ok: bool
     detail: str
+
+
+class UserDatasetImage(StrictModel):
+    filename: str = Field(min_length=1, max_length=200)
+    data_url: str = Field(min_length=1, max_length=4 * ((user_datasets.MAX_IMAGE_BYTES + 2) // 3) + 128)
+
+
+class UserDatasetUpload(StrictModel):
+    name: str = Field(min_length=1, max_length=80)
+    labels_csv: str | None = Field(default=None, min_length=1, max_length=64 * 1024)
+    images: list[UserDatasetImage] = Field(min_length=1, max_length=user_datasets.MAX_IMAGES)
 
 
 class ReadinessResponse(BaseModel):

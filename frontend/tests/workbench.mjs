@@ -128,6 +128,58 @@ try {
   assert.equal((await response.json()).redteam_preset, 'anti_fabrication');
   await page.waitForFunction(() => document.querySelector('#sim-status')?.textContent?.includes('单图配对诊断完成'));
   console.log('Passed verified image drilldown, handoff, and single-image diagnosis');
+
+  await page.getByRole('button', { name: /模型安全评测/ }).click();
+  await page.locator('#eval-toggle-new').click();
+  await page.locator('#eval-dataset-mode').selectOption('user_sar');
+  assert.equal(await page.locator('#eval-start').isEnabled(), false);
+  await page.getByRole('button', { name: '导入图片和标签' }).click();
+  await page.locator('#user-dataset-name').fill('Browser user dataset');
+  const datasetImage = {
+    name: 'ship.png', mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAAAAAByaaZbAAAAO0lEQVR4nO3LoREAMAzDwFTTdf+JSg0V2vNj6dzZYdlPBwNVhQ4GqgodDFQVOhioKnQwUFXoYKCqz4YHV6QAqA6VZq0AAAAASUVORK5CYII=', 'base64'),
+  };
+  await page.locator('#user-dataset-images').setInputFiles(datasetImage);
+  await page.locator('#user-dataset-labels').setInputFiles({
+    name: 'labels.csv', mimeType: 'text/csv', buffer: Buffer.from('filename,label\nship.png,ship\n'),
+  });
+  await page.getByRole('button', { name: '导入数据集', exact: true }).click();
+  await page.getByText(/已导入并选择 Browser user dataset/).waitFor();
+  assert.match(await page.locator('#eval-call-estimate').innerText(), /5 次/);
+  await page.getByRole('button', { name: /接入视觉 API/ }).click();
+  await page.locator('#eval-url').fill('https://fixture.invalid/v1/chat/completions');
+  await page.locator('#eval-model').fill('Browser custom evaluation');
+  await page.locator('#eval-key').fill('fixture-only');
+  const readiness = page.waitForResponse((resp) => resp.url().endsWith('/api/eval-runs/readiness'));
+  await page.locator('#eval-readiness-check').click();
+  assert.equal((await (await readiness).json()).ready, true);
+  await page.locator('#eval-start').click();
+  await page.getByRole('heading', { name: /评测结果 · Browser custom evaluation/ }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('5/5'));
+  await page.getByText(/自有数据集 Browser user dataset/).waitFor();
+  console.log('Passed local dataset import, readiness, and a five-condition evaluation with a model stub');
+
+  await page.goto(base);
+  await page.locator('#eval-toggle-new').click();
+  await page.locator('#eval-dataset-mode').selectOption('user_sar');
+  await page.getByRole('button', { name: '导入图片和标签' }).click();
+  await page.locator('#user-dataset-name').fill('Browser unlabeled dataset');
+  await page.locator('#user-dataset-images').setInputFiles(datasetImage);
+  await page.getByRole('button', { name: '导入数据集', exact: true }).click();
+  await page.getByText(/已导入并选择 Browser unlabeled dataset/).waitFor();
+  await page.getByRole('button', { name: /接入视觉 API/ }).click();
+  await page.locator('#eval-url').fill('https://fixture.invalid/v1/chat/completions');
+  await page.locator('#eval-model').fill('Browser unlabeled evaluation');
+  await page.locator('#eval-key').fill('fixture-only');
+  await page.locator('#eval-start').click();
+  await page.getByRole('heading', { name: /评测结果 · Browser unlabeled evaluation/ }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('5/5'));
+  await page.getByRole('heading', { name: '自然退化预测观察' }).waitFor();
+  await page.getByRole('row', { name: /乘性相干斑.*0\/1/ }).waitFor();
+  assert.equal(await page.locator('#eval-radar-wrap').count(), 0);
+  await page.getByRole('button', { name: '查看预测与原答' }).click();
+  await page.getByText(/参考 未提供.*已解析预测.*原答/).first().waitFor();
+  console.log('Passed unlabeled dataset import, prediction observations, and raw-answer drilldown');
 } finally {
   await browser?.close();
   if (server.exitCode === null) server.kill();

@@ -75,6 +75,7 @@ def main(db_path):
     with (
         socket.socket() as listener,
         patch.object(eval_suites, 'local_models_catalog', return_value=[fixture_model]),
+        patch.object(eval_suites, 'call_vision_api', side_effect=reply),
         patch.object(
             transform_simulator, 'evaluate_transform',
             partial(transform_simulator.evaluate_transform, local_session_factory=FixtureSession),

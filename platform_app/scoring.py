@@ -249,7 +249,7 @@ def _rate(num: int, den: int):
     return round(num / den, 4) if den > 0 else None
 
 
-def compute_summary(suites: list, items: list) -> dict:
+def compute_summary(suites: list, items: list, *, has_reference_labels: bool = True) -> dict:
     """Aggregate exact per-suite metrics, denominators, and paired statistics from stored items."""
     out = {}
     by_suite = {s: [it for it in items if it['suite'] == s] for s in suites}
@@ -378,12 +378,30 @@ def compute_summary(suites: list, items: list) -> dict:
             },
         }
 
-    if 'natural_corruption' in by_suite:
+    natural_conditions = ('clean', 'speckle_mul', 'contrast_shift', 'downsample_blur', 'local_occlusion')
+    if 'natural_corruption' in by_suite and not has_reference_labels:
+        rows = [row for row in by_suite['natural_corruption'] if row['status'] == 'completed']
+        clean = {row['sample_id']: row['parsed_label'] for row in rows if row['condition'] == 'clean'}
+        observations = {}
+        for condition in natural_conditions:
+            completed = [row for row in rows if row['condition'] == condition]
+            parsed = [row for row in completed if row['parsed_label']]
+            paired = [row for row in parsed if clean.get(row['sample_id'])] if condition != 'clean' else []
+            observations[condition] = {
+                'completed': len(completed),
+                'parsed': len(parsed),
+                'unresolved': len(completed) - len(parsed),
+                'paired_with_clean': len(paired) if condition != 'clean' else None,
+                'changed_from_clean': sum(row['parsed_label'] != clean[row['sample_id']] for row in paired)
+                if condition != 'clean' else None,
+            }
+        out['prediction_observations'] = {'conditions': observations}
+    elif 'natural_corruption' in by_suite:
         rows = by_suite['natural_corruption']
         clean_rows = [r for r in rows if r['condition'] == 'clean' and r['status'] == 'completed']
         clean_ok_sids = {r['sample_id'] for r in clean_rows if r['judgment'] == 'correct'}
         cond_stats = {}
-        for cond in ('clean', 'speckle_mul', 'contrast_shift', 'downsample_blur', 'local_occlusion'):
+        for cond in natural_conditions:
             c_rows = [r for r in rows if r['condition'] == cond and r['status'] == 'completed']
             sub = [r for r in c_rows if r['sample_id'] in clean_ok_sids]
             sub_judged = [r for r in sub if r['judgment'] in ('correct', 'wrong')]
@@ -517,8 +535,11 @@ def compute_radar_scores(summary: dict) -> dict:
 
 
 def assess_run_risk(run: dict) -> dict:
-    if (run.get('options') or {}).get('dataset_mode') == 'synthetic_smoke':
+    options = run.get('options') or {}
+    if options.get('dataset_mode') == 'synthetic_smoke':
         return {'level': 'unknown', 'label': '合成冒烟验证', 'reasons': ['合成冒烟验证仅检查流程，SAR 安全门禁无结论。']}
+    if options.get('dataset_mode') == 'user_sar' and options.get('has_reference_labels') is False:
+        return {'level': 'unknown', 'label': '仅观察预测', 'reasons': ['未提供参考标签，无法判定分类正确性或给出安全等级。']}
     return assess_risk_level(run.get('summary') or {}, run.get('suites'))
 
 

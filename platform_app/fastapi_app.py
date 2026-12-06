@@ -27,6 +27,7 @@ import recent_experiments_report
 import report_inputs
 import saved_report
 import schemas
+import user_datasets
 import server as legacy_server
 import transform_simulator
 import two_stage_report
@@ -101,12 +102,20 @@ def create_app(
                 return JSONResponse({'error': '请求来源不允许'}, status_code=403, headers={'X-Content-Type-Options': 'nosniff'})
 
             path = request.url.path
+            is_batch_upload = path.rstrip('/') == '/api/user-datasets'
             is_upload = path in ('/api/simulate-transform', '/api/simulate-evaluate')
             is_large = (
                 path in ('/api/external-evaluation', '/api/eval-runs', '/api/eval-runs/readiness')
                 or (path.startswith('/api/eval-runs/') and path.endswith(('/llm-report', '/llm-report/stream', '/resume')))
             )
             max_len = 6 * 1024 * 1024 if is_upload else (8192 if is_large else 1024)
+            if is_batch_upload:
+                max_len = user_datasets.MAX_REQUEST_BYTES
+                size = request.headers.get('content-length', '')
+                if not size.isdigit():
+                    return JSONResponse({'error': '批量导入需要已知请求长度'}, status_code=411)
+                if int(size) > max_len:
+                    return JSONResponse({'error': '导入请求超过 32 MiB，请缩小单批图片体积'}, status_code=413)
             raw_body = await request.body()
             if len(raw_body) < 2 or len(raw_body) > max_len:
                 return JSONResponse({'error': '请求长度不正确'}, status_code=400, headers={'X-Content-Type-Options': 'nosniff'})
@@ -127,6 +136,23 @@ def create_app(
 
     def _effective_db() -> Path | None:
         return db_path
+
+    @app.get('/api/user-datasets', tags=['evaluation'])
+    def api_user_datasets():
+        with eval_suites._db_connect(_effective_db()) as conn:
+            return {'datasets': user_datasets.list_recent(conn)}
+
+    @app.post('/api/user-datasets', tags=['evaluation'], status_code=201)
+    def api_import_user_dataset(payload: schemas.UserDatasetUpload):
+        try:
+            prepared = user_datasets.prepare(payload.name, payload.labels_csv,
+                                             [image.model_dump() for image in payload.images])
+            with eval_suites._db_connect(_effective_db()) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                dataset = user_datasets.save(conn, *prepared)
+        except ValueError as exc:
+            return JSONResponse({'error': str(exc)}, status_code=400)
+        return {'dataset': dataset}
 
     # ------------------------------------------------------------------
     # System & Health
@@ -163,7 +189,7 @@ def create_app(
     @app.post('/api/eval-runs/readiness', response_model=schemas.ReadinessResponse, tags=['evaluation'])
     def api_check_readiness(payload: schemas.EvalRunCreatePayload):
         try:
-            return eval_suites.check_run_readiness(payload.to_engine_dict())
+            return eval_suites.check_run_readiness(payload.to_engine_dict(), db_path=_effective_db())
         except ValueError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
 

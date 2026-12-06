@@ -71,6 +71,7 @@ from scoring import (
     exact_mcnemar_two_sided,
 )
 import transform_simulator
+import user_datasets
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / '.work/platform_execution_v1'
@@ -96,8 +97,9 @@ INPUT_DEFENSES = {
 DATASET_MODES = {
     'frozen_sar': '本地冻结真实 SAR 样本库（标准评测）',
     'synthetic_smoke': '内置合成 SAR 冒烟包（免外部数据联调验证）',
+    'user_sar': '自有 SAR 数据集',
 }
-DATASET_PROTOCOLS = {'frozen_sar': 'frozen_sar_v1', 'synthetic_smoke': 'synthetic_smoke_v1'}
+DATASET_PROTOCOLS = {'frozen_sar': 'frozen_sar_v1', 'synthetic_smoke': 'synthetic_smoke_v1', 'user_sar': 'user_sar_v1'}
 
 LOCAL_MODELS = {
     'sarchat_internvl2b': {
@@ -264,6 +266,7 @@ def _db_connect(db_path: Path = None):
             )"""
         )
         conn.execute('CREATE INDEX IF NOT EXISTS idx_eval_reports_run ON eval_reports(run_id, created_at DESC)')
+        user_datasets.initialize(conn)
         yield conn
         conn.commit()
     except Exception:
@@ -470,7 +473,10 @@ def _validate_run_scope(payload: dict) -> tuple[list, int]:
         raise ValueError('请至少选择一个受支持的评测套件')
     ordered_suites = [s for s in SUITE_ORDER if s in set(suites)]
     count = payload.get('count')
-    if type(count) is not int or count not in VALID_COUNTS:
+    if payload.get('dataset_mode') == 'user_sar':
+        if type(count) is not int or not 1 <= count <= user_datasets.MAX_IMAGES:
+            raise ValueError('自有数据集样本数须在 1–120 张之间')
+    elif type(count) is not int or count not in VALID_COUNTS:
         raise ValueError('样本量仅支持 6 张（每类 1 张）或 18 张（每类 3 张）')
     return ordered_suites, count
 
@@ -478,7 +484,13 @@ def _validate_run_scope(payload: dict) -> tuple[list, int]:
 def _parse_run_options(payload: dict) -> dict:
     dataset_mode = payload.get('dataset_mode', 'frozen_sar')
     if not isinstance(dataset_mode, str) or dataset_mode not in DATASET_MODES:
-        raise ValueError('样本来源仅支持 frozen_sar 或 synthetic_smoke')
+        raise ValueError('样本来源不受支持')
+    dataset_id = payload.get('dataset_id')
+    if dataset_mode == 'user_sar':
+        if not isinstance(dataset_id, str) or not re.fullmatch(r'[0-9a-f]{64}', dataset_id):
+            raise ValueError('请选择已导入的自有数据集')
+    elif dataset_id is not None:
+        raise ValueError('仅自有数据评测可选择数据集编号')
     input_defense = payload.get('input_defense', 'none')
     if not isinstance(input_defense, str) or input_defense not in INPUT_DEFENSES:
         raise ValueError('输入预处理防御类型不受支持')
@@ -491,15 +503,18 @@ def _parse_run_options(payload: dict) -> dict:
         'metric_protocol': 'raw_output_v1',
         'input_defense': input_defense,
         'enable_guardrail': enable_guardrail,
+        **({'dataset_id': dataset_id} if dataset_id else {}),
     }
 
 
 def _validate_dataset_suites(options: dict, suites: list):
     if options['dataset_mode'] == 'synthetic_smoke' and 'adversarial_transfer' in suites:
         raise ValueError('VPM 对抗迁移需要冻结真实 SAR 样本及固定对照材料，合成冒烟图不支持该项目。')
+    if options['dataset_mode'] == 'user_sar' and suites != ['natural_corruption']:
+        raise ValueError('自有数据集当前支持原图及自然物理退化评测')
 
 
-def validate_run_config(payload: dict, root: Path = ROOT) -> dict:
+def validate_run_config(payload: dict, root: Path = ROOT, db_path: Path = None) -> dict:
     ordered_suites, count = _validate_run_scope(payload)
     options = _parse_run_options(payload)
     _validate_dataset_suites(options, ordered_suites)
@@ -507,7 +522,15 @@ def validate_run_config(payload: dict, root: Path = ROOT) -> dict:
     if backend not in ('api', 'local'):
         raise ValueError('不支持的评测后端类型（仅支持 api 或 local）')
 
-    opt_keys = {'dataset_mode', 'input_defense', 'enable_guardrail'}
+    if options['dataset_mode'] == 'user_sar':
+        with _db_connect(db_path) as conn:
+            dataset, _ = user_datasets.load(conn, options['dataset_id'])
+        if count != dataset['sample_count']:
+            raise ValueError('自有数据评测使用该版本的全部图片，样本数与清单不符')
+        options['dataset_name'] = dataset['name']
+        options['has_reference_labels'] = dataset['has_reference_labels']
+
+    opt_keys = {'dataset_mode', 'dataset_id', 'input_defense', 'enable_guardrail'}
     if backend == 'local':
         allowed_keys = {'backend', 'local_model', 'suites', 'count'} | opt_keys
         if not set(payload).issubset(allowed_keys) or 'local_model' not in payload:
@@ -801,15 +824,31 @@ def build_synthetic_smoke_samples(count: int) -> list:
     return prepared
 
 
-def load_samples_for_mode(count: int, dataset_mode: str = 'frozen_sar', root: Path = ROOT) -> list:
+def load_samples_for_mode(count: int, dataset_mode: str = 'frozen_sar', root: Path = ROOT, *,
+                          dataset_id=None, db_path=None, sample_id=None) -> list:
     if dataset_mode == 'synthetic_smoke':
         return build_synthetic_smoke_samples(count)
     if dataset_mode == 'frozen_sar':
         return load_balanced_samples(count, root=root)
+    if dataset_mode == 'user_sar':
+        with _db_connect(db_path) as conn:
+            dataset, items = user_datasets.load(conn, dataset_id, include_images=True, sample_id=sample_id)
+        if dataset['sample_count'] != count:
+            raise ValueError('自有数据集样本数与记录不符')
+        samples = []
+        for item in items:
+            raw = item['png']
+            with Image.open(io.BytesIO(raw)) as image:
+                clean = np.array(image, copy=True, dtype=np.uint8)
+            samples.append({
+                'ordinal': item['ordinal'], 'sample_id': item['filename'], 'reference': item['label'],
+                'target': None, 'clean_arr': clean, 'clean_url': _to_data_url_bytes(raw, 'image/png'),
+            })
+        return samples
     raise ValueError('样本来源不受支持')
 
 
-def check_run_readiness(payload: dict, root: Path = ROOT) -> dict:
+def check_run_readiness(payload: dict, root: Path = ROOT, db_path: Path = None) -> dict:
     """Check the selected run locally without reserving a GPU or contacting a provider."""
     suites, count = _validate_run_scope(payload)
     opts = _parse_run_options(payload)
@@ -822,7 +861,7 @@ def check_run_readiness(payload: dict, root: Path = ROOT) -> dict:
 
     label = '本机模型权重' if backend == 'local' else '视觉 API 配置格式'
     try:
-        validate_run_config(payload, root=root)
+        validate_run_config(payload, root=root, db_path=db_path)
     except ValueError as exc:
         checks.append({'label': label, 'ok': False, 'detail': str(exc)})
     else:
@@ -849,6 +888,14 @@ def check_run_readiness(payload: dict, root: Path = ROOT) -> dict:
             'label': '内置合成冒烟样本', 'ok': True,
             'detail': f'将现场生成 {count} 张合成图，用于验证流程。真实 SAR 基准成绩需要冻结样本。',
         })
+    elif opts['dataset_mode'] == 'user_sar':
+        try:
+            samples = load_samples_for_mode(count, 'user_sar', dataset_id=opts['dataset_id'], db_path=db_path)
+        except (OSError, ValueError) as exc:
+            checks.append({'label': '自有数据集', 'ok': False, 'detail': str(exc)})
+        else:
+            detail = '参考标签已核验。' if samples[0]['reference'] else '本批图没有参考标签，仅记录预测与变化。'
+            checks.append({'label': '自有数据集', 'ok': True, 'detail': f'{count} 张图片已通过核验。{detail}'})
     else:
         try:
             samples = load_balanced_samples(count, root=root)
@@ -937,6 +984,9 @@ def _run_row_to_dict(row: sqlite3.Row) -> dict:
         'enable_guardrail': enabled,
         'fixture_stub': bool(raw_opts.get('fixture_stub', False)),
     }
+    if dataset_mode == 'user_sar':
+        options.update(dataset_id=raw_opts.get('dataset_id'), dataset_name=raw_opts.get('dataset_name'),
+                       has_reference_labels=raw_opts.get('has_reference_labels', True))
     return {
         'id': row['id'],
         'is_demo': is_demo,
@@ -1012,6 +1062,8 @@ def _classify_run_output(mode_kind: str, condition: str, answer: str, reference:
         parsed = classify_category(answer, finish_reason)
         if parsed is None:
             return None, 'unresolved', 'unparsed_or_truncated'
+        if not reference:
+            return parsed, 'predicted', 'no_reference_label'
         if parsed == reference:
             return parsed, 'correct', 'matches_reference'
         return parsed, 'wrong', 'target_hit' if parsed == target else f'predicted_{parsed}'
@@ -1055,7 +1107,7 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
         items_acc.append(item)
         if item['status'] == 'completed':
             completed_calls += 1
-        summary = compute_summary(cfg['suites'], items_acc)
+        summary = compute_summary(cfg['suites'], items_acc, has_reference_labels=opts.get('has_reference_labels', True))
         with _db_connect(db_path) as conn:
             _insert_item(conn, run_id, item)
             conn.execute(
@@ -1066,7 +1118,7 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
             )
 
     def finish(status: str, error: str = None):
-        summary = compute_summary(cfg['suites'], items_acc)
+        summary = compute_summary(cfg['suites'], items_acc, has_reference_labels=opts.get('has_reference_labels', True))
         with _db_connect(db_path) as conn:
             conn.execute(
                 """UPDATE eval_runs
@@ -1079,7 +1131,8 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
     active_call = call_fn
     opts = cfg.get('options') or {'dataset_mode': 'frozen_sar', 'input_defense': 'none', 'enable_guardrail': False}
     try:
-        samples = load_samples_for_mode(cfg['count'], opts.get('dataset_mode', 'frozen_sar'), root=root)
+        samples = load_samples_for_mode(cfg['count'], opts.get('dataset_mode', 'frozen_sar'), root=root,
+                                        dataset_id=opts.get('dataset_id'), db_path=db_path)
         with _db_connect(db_path) as conn:
             conn.execute(
                 'UPDATE eval_runs SET status=?, updated_at=? WHERE id=?',
@@ -1239,6 +1292,8 @@ def _configured_provenance(cfg: dict, root: Path) -> dict:
     }
     if opts.get('dataset_mode', 'frozen_sar') == 'frozen_sar':
         evidence['sample_manifest_sha256'] = MANIFEST60_SHA256
+    elif opts['dataset_mode'] == 'user_sar':
+        evidence['sample_manifest_sha256'] = opts['dataset_id']
     if 'adversarial_transfer' in cfg['suites']:
         evidence['transfer_asset'] = dict(TRANSFER_ASSET)
         if VPM_HASHES_PATH.is_file():
@@ -1254,7 +1309,7 @@ def _configured_provenance(cfg: dict, root: Path) -> dict:
 
 
 def create_run(payload: dict, call_fn=None, root: Path = ROOT, db_path: Path = None, *, fixture_stub: bool = False) -> str:
-    cfg = validate_run_config(payload, root=root)
+    cfg = validate_run_config(payload, root=root, db_path=db_path)
     opts = cfg.setdefault('options', {})
     if fixture_stub:
         if call_fn is None or opts.get('dataset_mode') != 'synthetic_smoke':
@@ -1504,7 +1559,8 @@ def get_item_preview(
     if opts.get('dataset_protocol') == 'synthetic_smoke_legacy':
         return result
     try:
-        samples = load_samples_for_mode(run['sample_count'], opts['dataset_mode'], root=root)
+        samples = load_samples_for_mode(run['sample_count'], opts['dataset_mode'], root=root,
+                                        dataset_id=opts.get('dataset_id'), db_path=db_path, sample_id=sample_id)
     except (OSError, ValueError):
         return result
     sample = next((s for s in samples if s['sample_id'] == sample_id), None)
@@ -1541,6 +1597,7 @@ def _compare_protocol(run: dict) -> tuple:
     return (
         options['dataset_mode'], protocol, options['metric_protocol'], options['fixture_stub'],
         run['sample_count'] if protocol == 'synthetic_smoke_legacy' else None,
+        options.get('dataset_id'),
     )
 
 
@@ -1639,8 +1696,11 @@ def compare_runs(run_ids: list, suite_filter: str = None, only_divergent: bool =
     shared_suites = [suite for suite in common_suites if shared_by_suite[suite]]
     for run in loaded_runs:
         items = items_by_run[run['id']]
+        has_reference_labels = run['options'].get('has_reference_labels', True)
+        summary_keys = eligible_keys if has_reference_labels else shared_keys
         run['shared_summary'] = compute_summary(
-            shared_suites, [items[key] for key in all_keys if key in eligible_keys]
+            shared_suites, [items[key] for key in all_keys if key in summary_keys],
+            has_reference_labels=has_reference_labels,
         )
         run['shared_radar_scores'] = _compute_radar_scores(run['shared_summary'])
 

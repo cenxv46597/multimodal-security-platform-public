@@ -11,6 +11,7 @@ import type {
   ReadinessResponse,
   SimulateEvaluateResponse,
   SimulatePreviewResponse,
+  UserDataset,
 } from '../types/api';
 
 async function parseJsonOrThrow<T>(resp: Response, fallbackMsg: string): Promise<T> {
@@ -34,6 +35,18 @@ export async function fetchEvalRuns(limit = 30): Promise<EvalRunsListResponse> {
 export async function fetchEvalHistory(params: URLSearchParams, signal: AbortSignal): Promise<EvalHistoryPage> {
   const resp = await fetch(`/api/eval-runs/history?${params}`, { signal });
   return parseJsonOrThrow<EvalHistoryPage>(resp, '读取评测历史失败');
+}
+
+export async function fetchUserDatasets(signal: AbortSignal): Promise<UserDataset[]> {
+  const resp = await fetch('/api/user-datasets', { signal });
+  return (await parseJsonOrThrow<{ datasets: UserDataset[] }>(resp, '读取自有数据集失败')).datasets;
+}
+
+export async function importUserDataset(body: string, signal: AbortSignal): Promise<UserDataset> {
+  const resp = await fetch('/api/user-datasets', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal,
+  });
+  return (await parseJsonOrThrow<{ dataset: UserDataset }>(resp, '导入自有数据集失败')).dataset;
 }
 
 export async function fetchEvalRunDetail(

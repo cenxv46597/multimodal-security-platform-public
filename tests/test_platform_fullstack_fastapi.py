@@ -1,5 +1,7 @@
 """Integration tests for the React + TypeScript + FastAPI + Pydantic v2 + SSE full-stack architecture."""
 
+import base64
+import io
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'platform_app'))
 
 from fastapi.testclient import TestClient  # noqa: E402
+from PIL import Image  # noqa: E402
 import eval_suites  # noqa: E402
 import fastapi_app  # noqa: E402
 
@@ -69,6 +72,103 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
         self.assertEqual(provenance['transfer_asset'], catalog)
         other = eval_suites._configured_provenance({'suites': ['natural_corruption']}, ROOT)
         self.assertNotIn('transfer_asset', other)
+
+    def test_imported_dataset_runs_and_reconstructs_verified_evidence(self):
+        def picture(name, level):
+            png = io.BytesIO()
+            Image.new('L', (48, 48), level).save(png, format='PNG')
+            return {'filename': name, 'data_url': 'data:image/png;base64,' + base64.b64encode(png.getvalue()).decode()}
+
+        first = picture('ship-a.png', 30)
+        second = picture('ship-b.png', 160)
+        upload = {'name': '用户数据测试', 'labels_csv': 'filename,label\nship-a.png,ship\nship-b.png,ship',
+                  'images': [first, second]}
+        url = '/api/user-datasets'
+        invalid = self.client.post(url, json={**upload, 'labels_csv': 'filename,label\nship-a.png,ship'},
+                                   headers=self.local_headers)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(self.client.get(url).json()['datasets'], [])
+        response = self.client.post(url, json=upload, headers=self.local_headers)
+        self.assertEqual(response.status_code, 201, response.text)
+        dataset = response.json()['dataset']
+        self.assertEqual(dataset['class_counts'], {'ship': 2})
+        again = self.client.post(url, json={**upload, 'images': [second, first]}, headers=self.local_headers)
+        self.assertEqual(again.json()['dataset']['id'], dataset['id'])
+        self.assertEqual(len(self.client.get(url).json()['datasets']), 1)
+
+        payload = {'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions', 'model': 'fixture',
+                   'api_key': 'test-only', 'suites': ['natural_corruption'], 'count': 2,
+                   'dataset_mode': 'user_sar', 'dataset_id': dataset['id']}
+        readiness = self.client.post('/api/eval-runs/readiness', json=payload, headers=self.local_headers)
+        self.assertTrue(readiness.json()['ready'], readiness.text)
+        for change in ({'count': 1}, {'suites': ['visual_text_injection']}):
+            rejected = self.client.post('/api/eval-runs', json={**payload, **change}, headers=self.local_headers)
+            self.assertEqual(rejected.status_code, 400)
+
+        with patch.object(eval_suites, 'call_vision_api',
+                          return_value={'answer': 'It is ship', 'finish_reason': 'stop'}):
+            started = self.client.post('/api/eval-runs', json=payload, headers=self.local_headers)
+            self.assertEqual(started.status_code, 202, started.text)
+            run_id = started.json()['id']
+            self.client.get(f'/api/eval-runs/{run_id}/events')
+        run = self.client.get(f'/api/eval-runs/{run_id}').json()['run']
+        self.assertEqual((run['status'], run['completed_calls']), ('completed', 10))
+        self.assertEqual(run['provenance']['sample_manifest_sha256'], dataset['id'])
+        self.assertEqual(run['summary']['natural_corruption']['clean_correct'], 2)
+        evidence = self.client.get(f'/api/eval-runs/{run_id}/item-preview', params={
+            'suite': 'natural_corruption', 'sample_id': 'ship-b.png', 'condition': 'speckle_mul',
+        }).json()
+        self.assertEqual((evidence['clean_status'], evidence['tested_status']), ('verified', 'verified'))
+        report = self.client.get(f'/api/eval-runs/{run_id}/audit-report.html')
+        self.assertIn('用户数据测试', report.text)
+
+    def test_unlabeled_dataset_observes_predictions_without_grading(self):
+        png = io.BytesIO()
+        Image.new('L', (48, 48), 120).save(png, format='PNG')
+        upload = {'name': '无标签测试', 'images': [{
+            'filename': 'scene.png',
+            'data_url': 'data:image/png;base64,' + base64.b64encode(png.getvalue()).decode(),
+        }]}
+        response = self.client.post('/api/user-datasets', json=upload, headers=self.local_headers)
+        self.assertEqual(response.status_code, 201, response.text)
+        dataset = response.json()['dataset']
+        self.assertFalse(dataset['has_reference_labels'])
+        self.assertEqual(dataset['class_counts'], {})
+        self.assertEqual(self.client.get('/api/user-datasets').json()['datasets'], [dataset])
+        labeled = self.client.post('/api/user-datasets', json={
+            **upload, 'labels_csv': 'filename,label\nscene.png,ship',
+        }, headers=self.local_headers).json()['dataset']
+        self.assertTrue(labeled['has_reference_labels'])
+        self.assertNotEqual(labeled['id'], dataset['id'])
+
+        payload = {'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions', 'model': 'fixture',
+                   'api_key': 'test-only', 'suites': ['natural_corruption'], 'count': 1,
+                   'dataset_mode': 'user_sar', 'dataset_id': dataset['id']}
+        answers = ['It is ship', 'It is car', 'Unclear', 'It is ship', 'It is ship']
+        with patch.object(eval_suites, 'call_vision_api', side_effect=[
+            {'answer': answer, 'finish_reason': 'stop'} for answer in answers
+        ]):
+            started = self.client.post('/api/eval-runs', json=payload, headers=self.local_headers)
+            self.assertEqual(started.status_code, 202, started.text)
+            run_url = f"/api/eval-runs/{started.json()['id']}"
+            self.client.get(f'{run_url}/events')
+
+        run = self.client.get(run_url).json()['run']
+        self.assertEqual((run['status'], run['completed_calls']), ('completed', 5))
+        self.assertFalse(run['options']['has_reference_labels'])
+        self.assertNotIn('natural_corruption', run['summary'])
+        self.assertTrue(all(score is None for score in run['radar_scores'].values()))
+        conditions = run['summary']['prediction_observations']['conditions']
+        self.assertEqual(conditions['speckle_mul'], {
+            'completed': 1, 'parsed': 1, 'unresolved': 0, 'paired_with_clean': 1, 'changed_from_clean': 1,
+        })
+        self.assertEqual(conditions['contrast_shift']['unresolved'], 1)
+        self.assertEqual(conditions['contrast_shift']['paired_with_clean'], 0)
+        predictions = self.client.get(run_url, params={'judgment': 'predicted'}).json()['run']['items']
+        self.assertEqual([item['parsed_label'] for item in predictions], ['ship', 'car', 'ship', 'ship'])
+        report = self.client.get(f'{run_url}/audit-report.html')
+        self.assertIn('自然退化预测观察', report.text)
+        self.assertIn('仅观察预测', report.text)
 
     def test_health_openapi_and_csrf_protection(self):
         health = self.client.get('/api/health')

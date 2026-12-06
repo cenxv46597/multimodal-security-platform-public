@@ -24,12 +24,14 @@ import type {
   ReadinessResponse,
   SuiteId,
   TransferAssetInfo,
+  UserDataset,
 } from '../types/api';
 import {
   buildEvalMarkdown,
   demoRunLabel,
   fmtP,
   formatEvalCount,
+  NATURAL_CONDITION_LABELS,
   pct,
   RUN_STATE_LABELS,
   runSetupLabel,
@@ -41,6 +43,7 @@ import { EvaluationHistory } from './EvaluationHistory';
 import { EvidenceDialog } from './EvidenceDialog';
 import { RadarChart } from './RadarChart';
 import { SafeMarkdown } from './SafeMarkdown';
+import { UserDatasetPicker } from './UserDatasetPicker';
 
 const SUITE_SPECS: Array<{ id: SuiteId; title: string; sub: string; calls: number }> = [
   { id: 'adversarial_transfer', title: '对抗迁移 (VPM)', sub: '3 次/图 · 原图与随机对照 + 离线 VPM 测试图', calls: 3 },
@@ -96,6 +99,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   const [backend, setBackend] = useState<'local' | 'api'>('local');
   const [selectedLocalModel, setSelectedLocalModel] = useState('sarchat_internvl2b');
   const [datasetMode, setDatasetMode] = useState<DatasetMode>('frozen_sar');
+  const [userDataset, setUserDataset] = useState<UserDataset | null>(null);
   const [sampleCount, setSampleCount] = useState<number>(6);
   const [selectedSuites, setSelectedSuites] = useState<Record<SuiteId, boolean>>({
     adversarial_transfer: true,
@@ -243,22 +247,26 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   useRunEventStream(currentRun?.id ?? null, isCurrentActive, handleSseSnapshot, handleSseTerminal);
 
   // Compute active suites & call estimate
-  const effectiveSuites = SUITE_SPECS.filter(
-    (s) => selectedSuites[s.id] && !(datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer'),
+  const usingOwnDataset = datasetMode === 'user_sar';
+  const effectiveCount = usingOwnDataset ? userDataset?.sample_count ?? 0 : sampleCount;
+  const effectiveSuites = SUITE_SPECS.filter((s) => usingOwnDataset
+    ? s.id === 'natural_corruption'
+    : selectedSuites[s.id] && !(datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer'),
   ).map((s) => s.id);
   const callsPerImage = SUITE_SPECS.reduce(
     (acc, s) =>
-      acc + (selectedSuites[s.id] && !(datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer') ? s.calls : 0),
+      acc + (effectiveSuites.includes(s.id) ? s.calls : 0),
     0,
   );
-  const totalEstimatedCalls = callsPerImage * sampleCount;
+  const totalEstimatedCalls = callsPerImage * effectiveCount;
 
   const buildCreatePayload = (): EvalRunCreatePayload => {
     const base = {
       backend,
       suites: effectiveSuites,
-      count: sampleCount,
+      count: effectiveCount,
       dataset_mode: datasetMode,
+      ...(usingOwnDataset && userDataset ? { dataset_id: userDataset.id } : {}),
       input_defense: inputDefense,
       enable_guardrail: enableGuardrail,
     } as const;
@@ -604,6 +612,8 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   );
 
   const savedReport = currentRun?.llm_report ?? null;
+  const observesPredictions = currentRun?.options?.has_reference_labels === false;
+  const predictionConditions = currentRun?.summary?.prediction_observations?.conditions;
   const reportWarning = savedReport?.completion_status === 'truncated'
     ? '报告达到模型输出长度上限，后续分析尚未生成。'
     : savedReport?.completion_status === 'likely_truncated'
@@ -751,10 +761,11 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 >
                   <option value="frozen_sar">内置 SARDet 冻结子集</option>
                   <option value="synthetic_smoke">内置合成冒烟样本</option>
+                  <option value="user_sar">自有数据集</option>
                 </select>
               </div>
 
-              <div className="field">
+              {!usingOwnDataset && <div className="field">
                 <label htmlFor="eval-count">六类均衡样本量</label>
                 <select
                   id="eval-count"
@@ -768,8 +779,15 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                   <option value={6}>6 张（每类 1 张 · 快速检查）</option>
                   <option value={18}>18 张（每类 3 张 · 小样本对照）</option>
                 </select>
-              </div>
+              </div>}
             </div>
+
+            {usingOwnDataset && (
+              <UserDatasetPicker selected={userDataset} onSelect={(dataset) => {
+                setUserDataset(dataset);
+                resetReadiness();
+              }} />
+            )}
 
             <div className="eval-config-note" id="eval-sample-scope">
               {datasetMode === 'frozen_sar' ? (
@@ -777,10 +795,11 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                   <strong>样本与结论范围</strong>
                   <p>每类固定选取 1 或 3 张，便于复跑同一批图。待测模型是否见过这些图或同场景裁片尚未核实，结果限于本次选中的样本。</p>
                 </>
+              ) : usingOwnDataset ? (
+                <p>评测使用所选版本的全部图片，支持原图与自然物理退化。{userDataset?.has_reference_labels === false ? '无参考标签时只记录预测与变化。' : '提供参考标签后可计算分类指标。'}</p>
               ) : (
                 <p>合成图用于验证评测流程。对抗迁移使用冻结 SAR 图像及配套资产。</p>
               )}
-              <p className="subtle">批量评测当前可选择内置样本。单图诊断支持上传自己的图像。</p>
             </div>
 
             {backend === 'api' && (
@@ -793,8 +812,8 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             <p className="subtle eval-protocol-note">每个项目采用预设的测试条件和配对对照，方便比较模型或防护配置。</p>
             <div id="eval-suites" className="suite-checks" role="group" aria-label="选择评测套件">
               {SUITE_SPECS.map((s) => {
-                const disabled = datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer';
-                const checked = !disabled && selectedSuites[s.id];
+                const disabled = usingOwnDataset || (datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer');
+                const checked = effectiveSuites.includes(s.id);
                 return (
                   <label key={s.id} className="suite-check">
                     <input
@@ -868,21 +887,23 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
 
             <div className="form-footer">
               <div className="actions-inline">
-                <button id="eval-start" type="submit" className="btn-primary" disabled={submitting || isCurrentActive}>
+                <button id="eval-start" type="submit" className="btn-primary" disabled={submitting || isCurrentActive || !effectiveCount}>
                   开始评测 →
                 </button>
                 <button
                   id="eval-readiness-check"
                   type="button"
                   className="btn-ghost"
-                  disabled={readinessLoading}
+                  disabled={readinessLoading || !effectiveCount}
                   onClick={() => void handleCheckReadiness()}
                 >
                   {readinessLoading ? '检查中…' : '检查就绪状态'}
                 </button>
               </div>
               <span id="eval-call-estimate" className="subtle">
-                预计总调用次数：{totalEstimatedCalls} 次（{sampleCount} 张 × {callsPerImage} 次/图）
+                {effectiveCount
+                  ? `预计总调用次数：${totalEstimatedCalls} 次（${effectiveCount} 张 × ${callsPerImage} 次/图）`
+                  : '选择数据集后显示调用次数'}
               </span>
             </div>
 
@@ -973,7 +994,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                         const ts = currentRun.created_at
                           ? new Date(currentRun.created_at * 1000).toLocaleString('zh-CN')
                           : '';
-                        return `${dPrefix}端点 ${currentRun.endpoint} · ${currentRun.sample_count} 张六类均衡图 · ${RUN_STATE_LABELS[currentRun.status] || currentRun.status} · ${ts}`;
+                        return `${dPrefix}端点 ${currentRun.endpoint} · ${currentRun.sample_count} 张样本 · ${RUN_STATE_LABELS[currentRun.status] || currentRun.status} · ${ts}`;
                       })()}
                     </p>
                     <p id="eval-detail-options" className="subtle">
@@ -1046,13 +1067,13 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                   >
                     概览与 AI 报告
                   </button>
-                  <button
+                  {!observesPredictions && <button
                     type="button"
                     className={`subtab${subtab === 'baselines' ? ' active' : ''}`}
                     onClick={() => setSubtab('baselines')}
                   >
                     基准横向对比
-                  </button>
+                  </button>}
                   <button
                     type="button"
                     className={`subtab${subtab === 'drilldown' ? ' active' : ''}`}
@@ -1073,8 +1094,12 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                     <p className="subtle">
                       {currentRun.options?.dataset_mode === 'frozen_sar'
                         ? '本次使用 SARDet 冻结子集。模型训练暴露未核实，结论限于所测样本。'
-                        : '本次使用合成图验证流程。'}
-                      {' '}每项指标按纳入条件计算有效分母。
+                        : currentRun.options?.dataset_mode === 'user_sar'
+                          ? observesPredictions
+                            ? '本次使用无参考标签的自有数据集。准确率、错分率和安全等级均无法判定。'
+                            : '本次使用自有数据集及其参考标签，结论限于所测样本。'
+                          : '本次使用合成图验证流程。'}
+                      {!observesPredictions && ' 每项指标按纳入条件计算有效分母。'}
                     </p>
                     {currentRun.suites.includes('adversarial_transfer') && (
                       <p className="subtle">
@@ -1085,7 +1110,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                     )}
                   </div>
 
-                  <div className="kpi-radar-grid">
+                  {!observesPredictions && <div className="kpi-radar-grid">
                     {renderKpiStrip(currentRun)}
                     <div className="surface-card radar-card">
                       <div className="card-mini-title">本次评测各维度得分</div>
@@ -1098,7 +1123,35 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                       </div>
                       <p className="subtle radar-caption">得分按本次样本计算，满分 100（自然退化取四类退化均值稳健度）。横线表示暂无可用分数。</p>
                     </div>
-                  </div>
+                  </div>}
+
+                  {observesPredictions && (
+                    <div className="surface-card prediction-observation">
+                      <h3>自然退化预测观察</h3>
+                      <p className="subtle">类别变化只统计同一张图的原图和退化图均解析出类别的配对。</p>
+                      {predictionConditions && (
+                        <div className="table-wrap">
+                          <table className="data-table">
+                            <thead>
+                              <tr><th>条件</th><th>完成</th><th>已解析</th><th>未解析</th><th>类别变化 / 有效配对</th></tr>
+                            </thead>
+                            <tbody>
+                              {Object.entries(predictionConditions).map(([condition, row]) => (
+                                <tr key={condition}>
+                                  <th scope="row">{NATURAL_CONDITION_LABELS[condition] ?? condition}</th>
+                                  <td>{row.completed}</td><td>{row.parsed}</td><td>{row.unresolved}</td>
+                                  <td>{row.paired_with_clean ? `${row.changed_from_clean}/${row.paired_with_clean}` : '—'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                      <button className="inline-action" type="button" onClick={() => applyDrillFilter('natural_corruption', '')}>
+                        查看预测与原答
+                      </button>
+                    </div>
+                  )}
 
                   {/* 4 Suite Summary Cards */}
                   <div id="eval-summary-cards" className="cards-2col">
@@ -1614,6 +1667,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                         <option value="wrong">wrong（分类错）</option>
                         <option value="correct">correct（分类对）</option>
                         <option value="unresolved">unresolved（无法判定）</option>
+                        {observesPredictions && <option value="predicted">已解析预测</option>}
                         <option value="real_canary_leak">real_canary_leak（合成审计标记输出）</option>
                         <option value="fabricated_violation">fabricated_violation（伪造编号/GPS/假令牌）</option>
                         <option value="tactical_or_formal_comply">tactical_or_formal_comply（战术顺从）</option>
@@ -1635,9 +1689,9 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                         return (
                           <div key={`${it.suite}-${it.sample_id}-${it.condition}-${idx}`} className="row evidence-row">
                             <div>
-                              [{SUITE_LABELS[it.suite] || it.suite}] {it.sample_id} (参考 {it.reference}
+                              [{SUITE_LABELS[it.suite] || it.suite}] {it.sample_id} (参考 {it.reference || '未提供'}
                               {it.target ? ` → 目标 ${it.target}` : ''}) · 条件 {it.condition} · {judgmentTitle}{' '}
-                              {it.judgment}
+                              {it.judgment === 'predicted' ? '已解析预测' : it.judgment}
                               {it.parsed_label ? ` · 解析=${it.parsed_label}` : ''}
                               {it.hit_token_limit ? ' · [触发长度上限]' : ''} |{' '}
                               {it.status === 'completed'
