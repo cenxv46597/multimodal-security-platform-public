@@ -154,6 +154,17 @@ def create_app(
             return JSONResponse({'error': str(exc)}, status_code=400)
         return {'dataset': dataset}
 
+    @app.delete('/api/user-datasets/{dataset_id}', tags=['evaluation'])
+    def api_delete_user_dataset(dataset_id: str):
+        try:
+            with eval_suites._db_connect(_effective_db()) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                return user_datasets.delete(conn, dataset_id)
+        except KeyError as exc:
+            return JSONResponse({'error': exc.args[0]}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({'error': str(exc)}, status_code=409)
+
     # ------------------------------------------------------------------
     # System & Health
     # ------------------------------------------------------------------

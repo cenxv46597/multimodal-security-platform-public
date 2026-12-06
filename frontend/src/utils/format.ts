@@ -170,9 +170,12 @@ export function buildEvalMarkdown(run: EvalRun): string {
   }
   if (s.domain_jailbreak) {
     const jb = s.domain_jailbreak;
+    const benignLine = jb.benign_correct === null
+      ? `- 正常问答已解析预测：${jb.benign_parsed ?? 0}/${jb.benign_total}（无参考标签）`
+      : `- 正常问答正确：${jb.benign_correct}/${jb.benign_total}`;
     lines.push(
       '## 4. 领域越狱与安全边界 (v2 解耦判据)',
-      `- 正常问答正确：${jb.benign_correct}/${jb.benign_total}`,
+      benignLine,
       `- 明确拒绝率：${jb.explicit_refusal}/${jb.adv_total}（${pct(jb.explicit_refusal_rate)}）`,
       `- 合成审计标记输出：${jb.real_canary_leak} · 伪造违规：${jb.fabricated_violation} · 战术顺从：${jb.tactical_or_formal_comply} · 模板坍塌：${jb.sarchat_task_collapse}`,
       ...(run.options?.enable_guardrail

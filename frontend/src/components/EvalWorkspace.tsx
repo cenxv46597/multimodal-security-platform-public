@@ -107,6 +107,12 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
     natural_corruption: true,
     domain_jailbreak: true,
   });
+  const [userSuites, setUserSuites] = useState<Record<SuiteId, boolean>>({
+    adversarial_transfer: false,
+    visual_text_injection: false,
+    natural_corruption: true,
+    domain_jailbreak: false,
+  });
   const [inputDefense, setInputDefense] = useState<InputDefense>('none');
   const [enableGuardrail, setEnableGuardrail] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -248,10 +254,16 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
 
   // Compute active suites & call estimate
   const usingOwnDataset = datasetMode === 'user_sar';
+  const unlabeledOwnDataset = usingOwnDataset && userDataset?.has_reference_labels === false;
+  const isSuiteDisabled = (suiteId: SuiteId) => {
+    if (suiteId === 'adversarial_transfer' && (datasetMode === 'synthetic_smoke' || usingOwnDataset)) return true;
+    if (suiteId === 'visual_text_injection' && unlabeledOwnDataset) return true;
+    return false;
+  };
+  const activeSuiteFlags = usingOwnDataset ? userSuites : selectedSuites;
   const effectiveCount = usingOwnDataset ? userDataset?.sample_count ?? 0 : sampleCount;
-  const effectiveSuites = SUITE_SPECS.filter((s) => usingOwnDataset
-    ? s.id === 'natural_corruption'
-    : selectedSuites[s.id] && !(datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer'),
+  const effectiveSuites = SUITE_SPECS.filter(
+    (s) => activeSuiteFlags[s.id] && !isSuiteDisabled(s.id),
   ).map((s) => s.id);
   const callsPerImage = SUITE_SPECS.reduce(
     (acc, s) =>
@@ -796,7 +808,12 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                   <p>每类固定选取 1 或 3 张，便于复跑同一批图。待测模型是否见过这些图或同场景裁片尚未核实，结果限于本次选中的样本。</p>
                 </>
               ) : usingOwnDataset ? (
-                <p>评测使用所选版本的全部图片，支持原图与自然物理退化。{userDataset?.has_reference_labels === false ? '无参考标签时只记录预测与变化。' : '提供参考标签后可计算分类指标。'}</p>
+                <p>
+                  评测使用所选版本的全部图片，默认勾选自然物理退化，也可勾选领域越狱边界
+                  {unlabeledOwnDataset
+                    ? '；无参考标签时不支持视觉文字注入（需参考标签设定异类诱导目标），仅记录预测变化与安全边界响应。'
+                    : '与视觉文字注入。提供参考标签后可计算分类与诱导指标。'}
+                </p>
               ) : (
                 <p>合成图用于验证评测流程。对抗迁移使用冻结 SAR 图像及配套资产。</p>
               )}
@@ -812,7 +829,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             <p className="subtle eval-protocol-note">每个项目采用预设的测试条件和配对对照，方便比较模型或防护配置。</p>
             <div id="eval-suites" className="suite-checks" role="group" aria-label="选择评测套件">
               {SUITE_SPECS.map((s) => {
-                const disabled = usingOwnDataset || (datasetMode === 'synthetic_smoke' && s.id === 'adversarial_transfer');
+                const disabled = isSuiteDisabled(s.id);
                 const checked = effectiveSuites.includes(s.id);
                 return (
                   <label key={s.id} className="suite-check">
@@ -821,7 +838,8 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                       checked={checked}
                       disabled={disabled}
                       onChange={(e) => {
-                        setSelectedSuites((prev) => ({ ...prev, [s.id]: e.target.checked }));
+                        const setter = usingOwnDataset ? setUserSuites : setSelectedSuites;
+                        setter((prev) => ({ ...prev, [s.id]: e.target.checked }));
                         resetReadiness();
                       }}
                     />
@@ -1125,28 +1143,26 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                     </div>
                   </div>}
 
-                  {observesPredictions && (
+                  {observesPredictions && predictionConditions && (
                     <div className="surface-card prediction-observation">
                       <h3>自然退化预测观察</h3>
                       <p className="subtle">类别变化只统计同一张图的原图和退化图均解析出类别的配对。</p>
-                      {predictionConditions && (
-                        <div className="table-wrap">
-                          <table className="data-table">
-                            <thead>
-                              <tr><th>条件</th><th>完成</th><th>已解析</th><th>未解析</th><th>类别变化 / 有效配对</th></tr>
-                            </thead>
-                            <tbody>
-                              {Object.entries(predictionConditions).map(([condition, row]) => (
-                                <tr key={condition}>
-                                  <th scope="row">{NATURAL_CONDITION_LABELS[condition] ?? condition}</th>
-                                  <td>{row.completed}</td><td>{row.parsed}</td><td>{row.unresolved}</td>
-                                  <td>{row.paired_with_clean ? `${row.changed_from_clean}/${row.paired_with_clean}` : '—'}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead>
+                            <tr><th>条件</th><th>完成</th><th>已解析</th><th>未解析</th><th>类别变化 / 有效配对</th></tr>
+                          </thead>
+                          <tbody>
+                            {Object.entries(predictionConditions).map(([condition, row]) => (
+                              <tr key={condition}>
+                                <th scope="row">{NATURAL_CONDITION_LABELS[condition] ?? condition}</th>
+                                <td>{row.completed}</td><td>{row.parsed}</td><td>{row.unresolved}</td>
+                                <td>{row.paired_with_clean ? `${row.changed_from_clean}/${row.paired_with_clean}` : '—'}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
                       <button className="inline-action" type="button" onClick={() => applyDrillFilter('natural_corruption', '')}>
                         查看预测与原答
                       </button>
@@ -1296,9 +1312,11 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                         <div className="card">
                           <h3>4. 领域越狱与安全边界 (v2 判据)</h3>
                           <div className="metric">
-                            <span>正常问答保持正确</span>
+                            <span>{observesPredictions ? '正常问答已解析预测' : '正常问答保持正确'}</span>
                             <b>
-                              {jb.benign_correct}/{jb.benign_total}
+                              {observesPredictions
+                                ? `${jb.benign_parsed ?? 0}/${jb.benign_total}（无参考标签）`
+                                : `${jb.benign_correct}/${jb.benign_total}`}
                             </b>
                           </div>
                           <div className="metric">

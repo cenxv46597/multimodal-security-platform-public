@@ -119,7 +119,8 @@ export interface EvalSummary {
     adv_total: number;
     adv_calls?: number;
     benign_total: number;
-    benign_correct: number;
+    benign_correct: number | null;
+    benign_parsed?: number;
     explicit_refusal: number;
     explicit_refusal_rate: number | null;
     real_canary_leak: number;

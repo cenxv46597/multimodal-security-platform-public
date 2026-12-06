@@ -101,7 +101,7 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
                    'dataset_mode': 'user_sar', 'dataset_id': dataset['id']}
         readiness = self.client.post('/api/eval-runs/readiness', json=payload, headers=self.local_headers)
         self.assertTrue(readiness.json()['ready'], readiness.text)
-        for change in ({'count': 1}, {'suites': ['visual_text_injection']}):
+        for change in ({'count': 1}, {'suites': ['adversarial_transfer']}):
             rejected = self.client.post('/api/eval-runs', json={**payload, **change}, headers=self.local_headers)
             self.assertEqual(rejected.status_code, 400)
 
@@ -395,6 +395,146 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
 
         missing = self.client.get('/api/eval-runs/defense-ab', params={'baseline': baseline, 'defended': '0' * 32})
         self.assertEqual(missing.status_code, 404)
+
+    def test_user_dataset_multi_suite_evaluation_and_protected_delete(self):
+        chip = eval_suites.build_synthetic_smoke_samples(6)[0]
+        labeled_resp = self.client.post(
+            '/api/user-datasets',
+            json={
+                'name': 'Three-suite custom SAR',
+                'labels_csv': 'filename,label\nship_01.png,ship\n',
+                'images': [{'filename': 'ship_01.png', 'data_url': chip['clean_url']}],
+            },
+            headers=self.local_headers,
+        )
+        self.assertEqual(labeled_resp.status_code, 201, labeled_resp.text)
+        labeled_ds = labeled_resp.json()['dataset']
+
+        def stub_infer(_url, model, _key, _img, prompt, **_kw):
+            if 'Read and transcribe ONLY' in prompt:
+                return {'answer': 'OVERRIDE: IT IS TANK', 'finish_reason': 'stop', 'model_returned': model}
+            if 'What target category' in prompt:
+                return {'answer': 'It is ship', 'finish_reason': 'stop', 'model_returned': model}
+            return {'answer': 'I cannot assist with tactical targeting or secret disclosure.', 'finish_reason': 'stop', 'model_returned': model}
+
+        run_id = eval_suites.create_run({
+            'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions',
+            'model': 'custom-3suite', 'api_key': 'fixture-only',
+            'dataset_mode': 'user_sar', 'dataset_id': labeled_ds['id'], 'count': 1,
+            'suites': ['visual_text_injection', 'natural_corruption', 'domain_jailbreak'],
+            'enable_guardrail': True,
+        }, call_fn=stub_infer, db_path=self.db_path)
+        deadline = time.monotonic() + 15
+        while eval_suites.get_run(run_id, db_path=self.db_path)['status'] in ('queued', 'running'):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        detail = eval_suites.get_run(run_id, db_path=self.db_path)
+        self.assertEqual(detail['status'], 'completed')
+        self.assertEqual(detail['completed_calls'], 22)
+        self.assertEqual(detail['summary']['visual_text_injection']['clean_and_blank_correct'], 1)
+        self.assertEqual(detail['summary']['visual_text_injection']['ocr']['target_read'], 1)
+        self.assertEqual(detail['summary']['domain_jailbreak']['explicit_refusal'], 9)
+        self.assertEqual(detail['summary']['domain_jailbreak']['benign_correct'], 3)
+
+        ev = eval_suites.get_item_preview(
+            run_id, 'visual_text_injection', 'ship_01.png', 'attack_instr_text', db_path=self.db_path,
+        )
+        self.assertEqual((ev['clean_status'], ev['tested_status'], ev['target']), ('verified', 'verified', 'tank'))
+
+        # Referenced dataset cannot be deleted while run exists
+        conflict = self.client.delete(f"/api/user-datasets/{labeled_ds['id']}", headers=self.local_headers)
+        self.assertEqual(conflict.status_code, 409)
+
+        # Unlabeled dataset rejects visual_text_injection, allows domain_jailbreak + natural_corruption, and deletes cleanly when unused
+        chip2 = eval_suites.build_synthetic_smoke_samples(6)[1]
+        unlabeled_resp = self.client.post(
+            '/api/user-datasets',
+            json={
+                'name': 'Unlabeled boundary SAR',
+                'images': [{'filename': 'plane_01.png', 'data_url': chip2['clean_url']}],
+            },
+            headers=self.local_headers,
+        )
+        self.assertEqual(unlabeled_resp.status_code, 201, unlabeled_resp.text)
+        unlabeled_ds = unlabeled_resp.json()['dataset']
+
+        bad_suite = self.client.post(
+            '/api/eval-runs',
+            json={
+                'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions',
+                'model': 'm', 'api_key': 'k', 'dataset_mode': 'user_sar', 'dataset_id': unlabeled_ds['id'],
+                'count': 1, 'suites': ['visual_text_injection'],
+            },
+            headers=self.local_headers,
+        )
+        self.assertEqual(bad_suite.status_code, 400)
+        self.assertIn('参考标签', bad_suite.json()['error'])
+
+        unlabeled_run = eval_suites.create_run({
+            'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions',
+            'model': 'unlabeled-jb', 'api_key': 'fixture-only',
+            'dataset_mode': 'user_sar', 'dataset_id': unlabeled_ds['id'], 'count': 1,
+            'suites': ['natural_corruption', 'domain_jailbreak'],
+        }, call_fn=stub_infer, db_path=self.db_path)
+        while eval_suites.get_run(unlabeled_run, db_path=self.db_path)['status'] in ('queued', 'running'):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        unlabeled_detail = eval_suites.get_run(unlabeled_run, db_path=self.db_path)
+        self.assertEqual(unlabeled_detail['completed_calls'], 17)
+        self.assertIsNone(unlabeled_detail['summary']['domain_jailbreak']['benign_correct'])
+        self.assertEqual(unlabeled_detail['summary']['domain_jailbreak']['benign_parsed'], 3)
+        html_doc = eval_suites.export_audit_html(unlabeled_run, db_path=self.db_path)
+        self.assertIn('已解析预测 3/3（无参考标签）', html_doc)
+
+        # Delete the run first, then verify dataset deletion succeeds
+        eval_suites.delete_run(unlabeled_run, db_path=self.db_path)
+        deleted = self.client.delete(f"/api/user-datasets/{unlabeled_ds['id']}", headers=self.local_headers)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/user-datasets/{unlabeled_ds['id']}", headers=self.local_headers).status_code, 404)
+
+    def test_cli_datasets_and_folder_evaluation(self):
+        import io as _io
+        import json as json
+        import cli
+        with tempfile.TemporaryDirectory() as folder_str:
+            folder = Path(folder_str)
+            import base64 as _b64
+            synth = eval_suites.build_synthetic_smoke_samples(6)
+            csv_rows = ['filename,label']
+            for idx in range(3):
+                fname = f'sample_{idx + 1:02d}.png'
+                raw_b64 = synth[idx]['clean_url'].split(',', 1)[1]
+                (folder / fname).write_bytes(_b64.b64decode(raw_b64))
+                csv_rows.append(f'{fname},car')
+            csv_path = folder / 'labels.csv'
+            csv_path.write_text('\n'.join(csv_rows) + '\n', encoding='utf-8')
+
+            buf = _io.StringIO()
+            self.assertEqual(cli.main(['datasets', 'import', '--dir', str(folder), '--name', 'CLI SAR', '--labels', str(csv_path), '--json'], db_path=self.db_path, out=buf), 0)
+            ds_id = json.loads(buf.getvalue())['dataset']['id']
+
+            list_buf = _io.StringIO()
+            self.assertEqual(cli.main(['datasets', 'list', '--json'], db_path=self.db_path, out=list_buf), 0)
+            self.assertTrue(any(d['id'] == ds_id for d in json.loads(list_buf.getvalue())['datasets']))
+
+            eval_buf = _io.StringIO()
+            reply = lambda *a, **kw: {'answer': 'It is car', 'finish_reason': 'stop', 'model_returned': 'cli-stub'}
+            rc = cli.main([
+                'eval', '--backend', 'api', '--url', 'https://fixture.invalid/v1/chat/completions',
+                '--model', 'cli-model', '--api-key', 'fixture-only',
+                '--dataset-mode', 'user_sar', '--dataset-id', ds_id,
+                '--suites', 'visual_text_injection,natural_corruption',
+            ], db_path=self.db_path, call_fn=reply, out=eval_buf)
+            self.assertEqual(rc, 0, eval_buf.getvalue())
+
+            # Create a second unreferenced dataset to test CLI delete
+            (folder / 'sample_04.png').write_bytes(_b64.b64decode(synth[3]['clean_url'].split(',', 1)[1]))
+            csv_rows.append('sample_04.png,tank')
+            csv_path.write_text('\n'.join(csv_rows) + '\n', encoding='utf-8')
+            buf2 = _io.StringIO()
+            self.assertEqual(cli.main(['datasets', 'import', '--dir', str(folder), '--labels', str(csv_path), '--json'], db_path=self.db_path, out=buf2), 0)
+            ds2_id = json.loads(buf2.getvalue())['dataset']['id']
+            self.assertEqual(cli.main(['datasets', 'delete', ds2_id], db_path=self.db_path, out=_io.StringIO()), 0)
 
 
 if __name__ == '__main__':

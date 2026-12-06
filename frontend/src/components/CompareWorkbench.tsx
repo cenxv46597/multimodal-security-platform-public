@@ -27,6 +27,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
   const [scope, setScope] = useState<'shared' | 'full'>('shared');
   const [suiteFilter, setSuiteFilter] = useState('');
   const [onlyDivergent, setOnlyDivergent] = useState(true);
+  const [modeTab, setModeTab] = useState<'multi' | 'defense'>('multi');
   const [statusText, setStatusText] = useState('正在加载历史评测记录…');
   const [comparison, setComparison] = useState<CompareRunsResponse | null>(null);
   const initializedRef = useRef(false);
@@ -196,20 +197,50 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
           <p className="page-sub">勾选 2–4 条评测记录，按严格共同分母对比核心指标、叠加雷达图与同一样本原答分歧（支持裸模型 vs 防护链 A/B 对比）。</p>
         </div>
         <div className="head-actions">
-          <button
-            id="compare-run-btn"
-            type="button"
-            className="btn-primary"
-            onClick={() => void executeCompare(selectedIds, suiteFilter, onlyDivergent)}
-          >
-            开始对比 →
-          </button>
+          {modeTab === 'multi' && (
+            <button
+              id="compare-run-btn"
+              type="button"
+              className="btn-primary"
+              onClick={() => void executeCompare(selectedIds, suiteFilter, onlyDivergent)}
+            >
+              开始对比 →
+            </button>
+          )}
           <button id="compare-refresh-btn" type="button" className="btn-ghost" onClick={() => void loadPicker(false)}>
             刷新记录
           </button>
         </div>
       </div>
 
+      <div id="compare-mode-tabs" className="compare-tabs" role="tablist" aria-label="对比模式切换">
+        <button
+          id="compare-tab-multi"
+          type="button"
+          role="tab"
+          aria-selected={modeTab === 'multi'}
+          className={`subtab${modeTab === 'multi' ? ' active' : ''}`}
+          onClick={() => setModeTab('multi')}
+        >
+          多模型横向对比
+        </button>
+        <button
+          id="compare-tab-defense"
+          type="button"
+          role="tab"
+          aria-selected={modeTab === 'defense'}
+          className={`subtab${modeTab === 'defense' ? ' active' : ''}`}
+          onClick={() => setModeTab('defense')}
+        >
+          固定配对防护对照
+        </button>
+      </div>
+
+      <div hidden={modeTab !== 'defense'}>
+        <DefenseAbPanel runs={runs} />
+      </div>
+
+      <div hidden={modeTab !== 'multi'}>
       <div className="surface-card">
         <div className="card-head">
           <div>
@@ -263,8 +294,6 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
           })}
         </div>
       </div>
-
-      <DefenseAbPanel runs={runs} />
 
       {comparison && (
         <div id="compare-result" className="compare-result">
@@ -439,6 +468,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
           </div>
         </div>
       )}
+      </div>
     </section>
   );
 };

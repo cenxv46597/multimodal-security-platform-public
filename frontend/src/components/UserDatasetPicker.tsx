@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { fetchUserDatasets, importUserDataset } from '../api/client';
+import { deleteUserDataset, fetchUserDatasets, importUserDataset } from '../api/client';
 import type { UserDataset } from '../types/api';
 import { triggerDownload } from '../utils/format';
 
@@ -89,6 +89,23 @@ export function UserDatasetPicker({ selected, onSelect }: {
     }
   };
 
+  const handleDelete = async () => {
+    if (!selected || busy) return;
+    setError('');
+    setResult('');
+    setBusy(true);
+    try {
+      await deleteUserDataset(selected.id);
+      setDatasets((previous) => previous.filter((item) => item.id !== selected.id));
+      setResult(`已移除自有数据集 ${selected.name}。`);
+      onSelect(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '删除失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="surface-card user-dataset-picker">
       <div className="field">
@@ -107,13 +124,21 @@ export function UserDatasetPicker({ selected, onSelect }: {
         <p className="subtle">
           {selected.has_reference_labels
             ? Object.entries(selected.class_counts).map(([key, count]) => `${labels[key] ?? key} ${count} 张`).join(' · ')
-            : '无参考标签，可查看每张图的预测和模型原答。'}
+            : '无参考标签，可查看每张图的预测、退化变化与安全边界响应。'}
         </p>
       )}
-      <button type="button" className="btn-ghost btn-sm" aria-expanded={showImport}
-        disabled={busy} onClick={() => setShowImport(!showImport)}>
-        {showImport ? '收起导入' : '导入图片和标签'}
-      </button>
+      <div className="actions-inline">
+        <button type="button" className="btn-ghost btn-sm" aria-expanded={showImport}
+          disabled={busy} onClick={() => setShowImport(!showImport)}>
+          {showImport ? '收起导入' : '导入图片和标签'}
+        </button>
+        {selected && (
+          <button id="user-dataset-delete" type="button" className="btn-danger-ghost btn-sm"
+            disabled={busy} onClick={() => void handleDelete()}>
+            删除所选数据集
+          </button>
+        )}
+      </div>
       {showImport && (
         <div className="user-dataset-import">
           <p className="subtle">选择 1–120 张 PNG、JPEG、BMP 或 WebP，单图最多 4 MiB。CSV 中每一行的文件名须与所选图片对应。</p>

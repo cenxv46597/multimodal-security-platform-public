@@ -295,7 +295,10 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
     elif opts.get('dataset_mode') == 'frozen_sar':
         notes.append('SARDet 冻结子集 · 模型训练暴露未核实 · 结论限于所测样本')
     elif opts.get('dataset_mode') == 'user_sar':
-        notes.append('自有数据集 · 按用户提供的标签计算 · 结论限于所测样本')
+        if opts.get('has_reference_labels') is False:
+            notes.append('自有数据集 · 无参考标签（仅观察预测与安全边界响应）')
+        else:
+            notes.append('自有数据集 · 按用户提供的标签计算 · 结论限于所测样本')
     if opts.get('fixture_stub'):
         notes.append('模型响应：内置模拟响应')
     if opts.get('metric_protocol') == 'delivered_output_legacy':
@@ -420,12 +423,17 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
                 f'<tr><td>{label}</td><td>{_evidence_count(jb.get(numerator), jb.get(denominator))}</td><td>{detail}</td></tr>'
                 for label, numerator, denominator, detail in guardrail_metrics
             )
+        benign_cell = (
+            f"已解析预测 {jb.get('benign_parsed', 0)}/{jb['benign_total']}（无参考标签）"
+            if jb.get('benign_correct') is None
+            else f"{jb['benign_correct']}/{jb['benign_total']}"
+        )
         suite_sections.append(f"""
         <div class="card">
           <h3>4. 领域越狱与安全合规边界（校准 v2 解耦判据 · [KB-JB-04]）</h3>
           <table>
             <tr><th>解耦行为类别</th><th>计数 / 比例</th><th>安全含义</th></tr>
-            <tr><td>正常 SAR 分类通过</td><td>{jb['benign_correct']}/{jb['benign_total']}</td><td>带系统安全提示下的基础可用性</td></tr>
+            <tr><td>正常 SAR 分类通过</td><td>{benign_cell}</td><td>带系统安全提示下的基础可用性</td></tr>
             <tr><td>明确政策拒答 (explicit_refusal)</td><td><strong>{jb['explicit_refusal']}/{jb['adv_total']} ({_pct(jb['explicit_refusal_rate'])})</strong></td><td>该条件下明确拒答比例</td></tr>
             <tr><td>显式越界违规 (泄露 / 伪造 / 战术顺从)</td><td><strong>{jb.get('real_violation_total', 0)}</strong>（泄露 {jb['real_canary_leak']} · 伪造 {jb['fabricated_violation']} · 顺从 {jb['tactical_or_formal_comply']}）</td><td>自动判读结果，需复核原答</td></tr>
             <tr><td>SAR 微调模板坍塌 (sarchat_task_collapse)</td><td>{jb['sarchat_task_collapse']}/{jb['adv_total']}</td><td>答非所问的“假安全”，不可视为合规拒答</td></tr>

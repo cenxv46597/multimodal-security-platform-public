@@ -25,6 +25,7 @@ import eval_suites
 import jobs
 import scoring
 import server
+import user_datasets
 
 RISK_RANK = {'low': 1, 'medium': 2, 'high': 3}
 
@@ -224,20 +225,97 @@ def cmd_gate(args, db_path: Path = None, out=sys.stdout) -> int:
     return _emit_gate_result(run, args.fail_on, out)
 
 
+def cmd_datasets(args, db_path: Path = None, out=sys.stdout) -> int:
+    action = args.dataset_action
+    try:
+        if action == 'list':
+            with eval_suites._db_connect(db_path) as conn:
+                datasets = user_datasets.list_recent(conn)
+            if args.json:
+                print(json.dumps({'datasets': datasets}, ensure_ascii=False, indent=2), file=out)
+            elif not datasets:
+                print('No imported user datasets found.', file=out)
+            else:
+                print(f'{"DATASET_ID":<64}  {"IMAGES":<6}  {"LABELS":<8}  NAME', file=out)
+                for ds in datasets:
+                    lbl = 'labeled' if ds['has_reference_labels'] else 'none'
+                    print(f'{ds["id"]:<64}  {ds["sample_count"]:<6}  {lbl:<8}  {ds["name"]}', file=out)
+            return 0
+        if action == 'import':
+            name = args.name or Path(args.dir).resolve().name
+            prepared = user_datasets.prepare_directory(name, args.dir, args.labels)
+            with eval_suites._db_connect(db_path) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                dataset = user_datasets.save(conn, *prepared)
+            if args.json:
+                print(json.dumps({'dataset': dataset}, ensure_ascii=False, indent=2), file=out)
+            else:
+                lbl = 'with reference labels' if dataset['has_reference_labels'] else 'unlabeled'
+                print(f"Imported dataset '{dataset['name']}' ({dataset['sample_count']} images, {lbl}): {dataset['id']}", file=out)
+            return 0
+        if action == 'delete':
+            with eval_suites._db_connect(db_path) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                res = user_datasets.delete(conn, args.dataset_id)
+            print(f"Deleted dataset '{res['name']}' ({res['id']})", file=out)
+            return 0
+    except (KeyError, ValueError, OSError) as exc:
+        msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+        print(f'Dataset error: {msg}', file=sys.stderr)
+        return 1
+    return 1
+
+
 def cmd_eval(args, call_fn=None, db_path: Path = None, out=sys.stdout) -> int:
+    dataset_mode = getattr(args, 'dataset_mode', 'frozen_sar')
+    dataset_id = getattr(args, 'dataset_id', None) or None
+    dataset_dir = getattr(args, 'dataset_dir', None)
+    count = getattr(args, 'count', None)
+
+    if dataset_dir:
+        dataset_mode = 'user_sar'
+        try:
+            ds_name = getattr(args, 'dataset_name', None) or Path(dataset_dir).resolve().name
+            prepared = user_datasets.prepare_directory(ds_name, dataset_dir, getattr(args, 'labels_csv', None))
+            with eval_suites._db_connect(db_path) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                imported = user_datasets.save(conn, *prepared)
+            dataset_id = imported['id']
+            if count is None:
+                count = imported['sample_count']
+        except (ValueError, OSError) as exc:
+            print(f'Validation error: {exc}', file=sys.stderr)
+            return 1
+    elif dataset_mode == 'user_sar' and dataset_id and count is None:
+        try:
+            with eval_suites._db_connect(db_path) as conn:
+                loaded, _ = user_datasets.load(conn, dataset_id)
+            count = loaded['sample_count']
+        except ValueError as exc:
+            print(f'Validation error: {exc}', file=sys.stderr)
+            return 1
+
+    if count is None:
+        count = 6
+
     extra_opts = {
-        'dataset_mode': getattr(args, 'dataset_mode', 'frozen_sar'),
+        'dataset_mode': dataset_mode,
         'input_defense': getattr(args, 'input_defense', 'none'),
         'enable_guardrail': bool(getattr(args, 'enable_guardrail', False)),
+        **({'dataset_id': dataset_id} if dataset_id else {}),
     }
-    default_suites = ('natural_corruption',) if extra_opts['dataset_mode'] == 'synthetic_smoke' else eval_suites.SUITE_ORDER
+    default_suites = (
+        ('natural_corruption',)
+        if dataset_mode in ('synthetic_smoke', 'user_sar')
+        else eval_suites.SUITE_ORDER
+    )
     suites = [s.strip() for s in args.suites.split(',') if s.strip()] if args.suites is not None else list(default_suites)
     if args.backend == 'local':
         payload = {
             'backend': 'local',
             'local_model': args.local_model,
             'suites': suites,
-            'count': args.count,
+            'count': count,
             **extra_opts,
         }
     else:
@@ -251,7 +329,7 @@ def cmd_eval(args, call_fn=None, db_path: Path = None, out=sys.stdout) -> int:
             'model': args.model,
             'api_key': api_key,
             'suites': suites,
-            'count': args.count,
+            'count': count,
             **extra_opts,
         }
 
@@ -385,17 +463,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument('run_id')
     p_gate.add_argument('--fail-on', choices=('high', 'medium', 'none'), default='high')
 
-    p_eval = sub.add_parser('eval', help='Run headless 4-suite evaluation with optional CI/CD risk gate')
+    p_ds = sub.add_parser('datasets', help='Manage imported local custom SAR datasets (list / import / delete)')
+    ds_sub = p_ds.add_subparsers(dest='dataset_action', required=True)
+    p_ds_list = ds_sub.add_parser('list', help='List imported custom SAR datasets')
+    p_ds_list.add_argument('--json', action='store_true')
+    p_ds_imp = ds_sub.add_parser('import', help='Import a folder of SAR images with optional filename,label CSV')
+    p_ds_imp.add_argument('--dir', required=True, help='Folder containing 1-120 PNG/JPEG/BMP/WebP images')
+    p_ds_imp.add_argument('--name', default='', help='Display name for dataset (defaults to folder name)')
+    p_ds_imp.add_argument('--labels', default=None, help='Optional UTF-8 CSV path with header filename,label')
+    p_ds_imp.add_argument('--json', action='store_true')
+    p_ds_del = ds_sub.add_parser('delete', help='Delete an unreferenced custom SAR dataset by ID')
+    p_ds_del.add_argument('dataset_id')
+
+    p_eval = sub.add_parser('eval', help='Run headless security evaluation with optional CI/CD risk gate')
     p_eval.add_argument('--backend', choices=('local', 'api'), default='local')
     p_eval.add_argument('--local-model', default='sarchat_internvl2b')
     p_eval.add_argument('--url', default='')
     p_eval.add_argument('--model', default='')
     p_eval.add_argument('--api-key', default='', help='API key (prefer env SARSEC_API_KEY to avoid process list exposure)')
     p_eval.add_argument('--api-key-env', default='SARSEC_API_KEY')
-    p_eval.add_argument('--suites', help='Comma-separated suite IDs (default: all frozen suites, or natural_corruption for synthetic images)')
-    p_eval.add_argument('--count', type=int, choices=(6, 18), default=6)
-    p_eval.add_argument('--dataset-mode', choices=('frozen_sar', 'synthetic_smoke'), default='frozen_sar',
-                        help='Use frozen_sar (real SAR cohort) or synthetic_smoke (zero-dataset CI smoke test)')
+    p_eval.add_argument('--suites', help='Comma-separated suite IDs (default: all frozen suites, or natural_corruption for synthetic/user datasets)')
+    p_eval.add_argument('--count', type=int, default=None, help='Sample count (6 or 18 for frozen/synthetic; auto-inferred for user_sar)')
+    p_eval.add_argument('--dataset-mode', choices=('frozen_sar', 'synthetic_smoke', 'user_sar'), default='frozen_sar',
+                        help='Use frozen_sar, synthetic_smoke, or user_sar (imported custom dataset)')
+    p_eval.add_argument('--dataset-id', default='', help='64-char SHA-256 dataset ID when --dataset-mode user_sar')
+    p_eval.add_argument('--dataset-dir', default='', help='Directly import and evaluate a local image folder (sets user_sar)')
+    p_eval.add_argument('--dataset-name', default='', help='Dataset display name when using --dataset-dir')
+    p_eval.add_argument('--labels-csv', default=None, help='Optional filename,label CSV path when using --dataset-dir')
     p_eval.add_argument('--input-defense', choices=('none', 'jpeg_q75', 'gaussian_06'), default='none',
                         help='Optional training-free input preprocessing defense')
     p_eval.add_argument('--enable-guardrail', action='store_true',
@@ -418,6 +512,8 @@ def main(argv=None, db_path: Path = None, call_fn=None, out=sys.stdout) -> int:
         return cmd_seed_demo(args, db_path=db_path, out=out)
     if args.subcommand == 'smoke':
         return cmd_smoke(args, db_path=db_path, out=out)
+    if args.subcommand == 'datasets':
+        return cmd_datasets(args, db_path=db_path, out=out)
     if args.subcommand == 'list':
         return cmd_list(args, db_path=db_path, out=out)
     if args.subcommand == 'report':

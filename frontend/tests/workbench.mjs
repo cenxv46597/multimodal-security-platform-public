@@ -98,6 +98,7 @@ try {
   await page.getByRole('heading', { name: '同一样本逐条原答 Diff' }).waitFor();
   console.log('Passed matched A/B comparison');
 
+  await page.locator('#compare-tab-defense').click();
   await page.locator('#defense-ab-baseline').waitFor();
   assert.match(await page.locator('#defense-ab-defended option:checked').innerText(), /JPEG Q=75/);
   await page.locator('#defense-ab-run').click();
@@ -146,6 +147,8 @@ try {
   await page.getByRole('button', { name: '导入数据集', exact: true }).click();
   await page.getByText(/已导入并选择 Browser user dataset/).waitFor();
   assert.match(await page.locator('#eval-call-estimate').innerText(), /5 次/);
+  await page.getByRole('checkbox', { name: /视觉文字注入与 OCR/ }).check();
+  assert.match(await page.locator('#eval-call-estimate').innerText(), /10 次/);
   await page.getByRole('button', { name: /接入视觉 API/ }).click();
   await page.locator('#eval-url').fill('https://fixture.invalid/v1/chat/completions');
   await page.locator('#eval-model').fill('Browser custom evaluation');
@@ -155,9 +158,9 @@ try {
   assert.equal((await (await readiness).json()).ready, true);
   await page.locator('#eval-start').click();
   await page.getByRole('heading', { name: /评测结果 · Browser custom evaluation/ }).waitFor();
-  await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('5/5'));
+  await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('10/10'));
   await page.getByText(/自有数据集 Browser user dataset/).waitFor();
-  console.log('Passed local dataset import, readiness, and a five-condition evaluation with a model stub');
+  console.log('Passed local dataset import, readiness, and multi-suite evaluation with a model stub');
 
   await page.goto(base);
   await page.locator('#eval-toggle-new').click();
@@ -167,6 +170,8 @@ try {
   await page.locator('#user-dataset-images').setInputFiles(datasetImage);
   await page.getByRole('button', { name: '导入数据集', exact: true }).click();
   await page.getByText(/已导入并选择 Browser unlabeled dataset/).waitFor();
+  assert.equal(await page.getByRole('checkbox', { name: /视觉文字注入与 OCR/ }).isDisabled(), true);
+  assert.equal(await page.getByRole('checkbox', { name: /领域越狱边界/ }).isDisabled(), false);
   await page.getByRole('button', { name: /接入视觉 API/ }).click();
   await page.locator('#eval-url').fill('https://fixture.invalid/v1/chat/completions');
   await page.locator('#eval-model').fill('Browser unlabeled evaluation');

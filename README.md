@@ -113,11 +113,18 @@ python -m platform_app gate RUN_ID --fail-on high
 
 ### 自有数据接入
 
-在「新建评测 → 样本来源 → 自有数据集」批量导入图片。参考标签可选，使用 UTF-8 CSV，表头为 `filename,label`。支持 `ship`、`aircraft`、`car`、`tank`、`bridge` 和 `harbor`。选择 CSV 时，每张图需要一条标签记录，可在页面下载模板。
+在「新建评测 → 样本来源 → 自有数据集」批量导入图片。参考标签可选，使用 UTF-8 CSV，表头为 `filename,label`。支持 `ship`、`aircraft`、`car`、`tank`、`bridge` 和 `harbor`。选择 CSV 时，每张图需要一条标签记录，可在页面下载模板；未被历史评测引用的数据集可在页面或命令行删除。
 
-没有参考标签时，可查看每张图的模型预测、原始回答和退化前后的类别变化。有效配对只纳入原图和退化图都解析出类别的样本。准确率、错分率与安全等级需要参考标签。为同一批图补齐标签后重新导入会生成新的数据集版本。
+提供参考标签时，支持运行**自然物理退化**、**视觉文字注入与 OCR** 及**领域越狱与安全边界**三项评测（VPM 对抗迁移仍需冻结样本及配套扰动资产）。没有参考标签时，支持自然物理退化预测观察与领域越狱边界测试，不计算分类准确率、错分率或安全等级；为同一批图补齐标签后重新导入会生成新的数据集版本。
 
-一次最多 120 张 PNG、JPEG、BMP 或 WebP，单图最多 4 MiB，整个上传请求最多 32 MiB。导入会生成灰度版本，长边最多 1024 像素，按文件名、参考标签与处理后图像指纹固定数据集版本。评测使用所选版本的全部图片，报告按提供的标签计算。首版支持原图及自然退化测试。选择外部视觉 API 并启动评测后，图片会发给选定的服务。
+一次最多 120 张 PNG、JPEG、BMP 或 WebP，单图最多 4 MiB，整个上传请求最多 32 MiB。导入会生成灰度版本，长边最多 1024 像素，按文件名、参考标签与处理后图像指纹固定数据集版本。命令行同样支持导入与直接评测本地目录：
+
+```bash
+python -m platform_app datasets import --dir ./my_sar --labels ./labels.csv --name "港区巡检集"
+python -m platform_app datasets list
+python -m platform_app eval --backend api --url https://.../v1/chat/completions --model MODEL_NAME \
+  --dataset-dir ./my_sar --labels-csv ./labels.csv --suites natural_corruption,visual_text_injection,domain_jailbreak
+```
 
 ## 开发
 

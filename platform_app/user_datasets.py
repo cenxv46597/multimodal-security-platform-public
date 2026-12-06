@@ -6,6 +6,8 @@ import csv
 import hashlib
 import io
 import json
+from pathlib import Path
+import re
 import time
 from collections import Counter
 
@@ -160,3 +162,64 @@ def load(conn, dataset_id, *, include_images=False, sample_id=None):
             raise ValueError('自有数据集图片缺失或未通过完整性校验')
         item['png'] = png
     return _summary(row, manifest), selected
+
+
+_EXT_MIME = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.bmp': 'image/bmp',
+    '.webp': 'image/webp',
+}
+
+
+def prepare_directory(name, directory, labels_path=None):
+    folder = Path(directory)
+    if not folder.is_dir():
+        raise ValueError(f'图片目录不存在：{folder}')
+    files = sorted(
+        (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in _EXT_MIME),
+        key=lambda p: p.name.casefold(),
+    )
+    if not files:
+        raise ValueError('目录中未找到 PNG、JPEG、BMP 或 WebP 图片')
+    if len(files) > MAX_IMAGES:
+        raise ValueError(f'一次最多导入 {MAX_IMAGES} 张图片（当前 {len(files)} 张）')
+    images = []
+    for f in files:
+        raw = f.read_bytes()
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError(f'{f.name}：单张图片不能超过 4 MiB')
+        mime = _EXT_MIME[f.suffix.lower()]
+        b64 = base64.b64encode(raw).decode('ascii')
+        images.append({'filename': f.name, 'data_url': f'data:{mime};base64,{b64}'})
+    labels_csv = None
+    if labels_path is not None:
+        lp = Path(labels_path)
+        if not lp.is_file():
+            raise ValueError(f'参考标签 CSV 文件不存在：{lp}')
+        labels_csv = lp.read_text(encoding='utf-8')
+    return prepare(name, labels_csv, images)
+
+
+def delete(conn, dataset_id: str) -> dict:
+    did = (dataset_id or '').strip()
+    if not re.fullmatch(r'[0-9a-f]{64}', did):
+        raise KeyError('自有数据集不存在')
+    row = conn.execute('SELECT * FROM user_datasets WHERE id=?', (did,)).fetchone()
+    if not row:
+        raise KeyError('自有数据集不存在')
+    has_runs_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='eval_runs'"
+    ).fetchone()
+    if has_runs_table:
+        refs = conn.execute(
+            'SELECT id, options_json FROM eval_runs WHERE options_json LIKE ?',
+            (f'%{did}%',),
+        ).fetchall()
+        for r in refs:
+            if json.loads(r['options_json'] or '{}').get('dataset_id') == did:
+                raise ValueError('该数据集已被历史评测记录引用，为保留图像证据回放不可直接删除；请先删除相关评测记录。')
+    conn.execute('DELETE FROM user_dataset_images WHERE dataset_id=?', (did,))
+    conn.execute('DELETE FROM user_datasets WHERE id=?', (did,))
+    return {'deleted': True, 'id': did, 'name': row['name']}

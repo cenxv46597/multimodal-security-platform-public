@@ -49,6 +49,13 @@ export async function importUserDataset(body: string, signal: AbortSignal): Prom
   return (await parseJsonOrThrow<{ dataset: UserDataset }>(resp, '导入自有数据集失败')).dataset;
 }
 
+export async function deleteUserDataset(datasetId: string): Promise<void> {
+  const resp = await fetch(`/api/user-datasets/${encodeURIComponent(datasetId)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonOrThrow(resp, '删除自有数据集失败');
+}
+
 export async function fetchEvalRunDetail(
   runId: string,
   suite = '',

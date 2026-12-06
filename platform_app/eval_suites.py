@@ -508,10 +508,8 @@ def _parse_run_options(payload: dict) -> dict:
 
 
 def _validate_dataset_suites(options: dict, suites: list):
-    if options['dataset_mode'] == 'synthetic_smoke' and 'adversarial_transfer' in suites:
-        raise ValueError('VPM 对抗迁移需要冻结真实 SAR 样本及固定对照材料，合成冒烟图不支持该项目。')
-    if options['dataset_mode'] == 'user_sar' and suites != ['natural_corruption']:
-        raise ValueError('自有数据集当前支持原图及自然物理退化评测')
+    if options['dataset_mode'] in ('synthetic_smoke', 'user_sar') and 'adversarial_transfer' in suites:
+        raise ValueError('VPM 对抗迁移需要冻结真实 SAR 样本及固定对照材料，合成冒烟图与自有数据集不支持该项目。')
 
 
 def validate_run_config(payload: dict, root: Path = ROOT, db_path: Path = None) -> dict:
@@ -527,6 +525,8 @@ def validate_run_config(payload: dict, root: Path = ROOT, db_path: Path = None) 
             dataset, _ = user_datasets.load(conn, options['dataset_id'])
         if count != dataset['sample_count']:
             raise ValueError('自有数据评测使用该版本的全部图片，样本数与清单不符')
+        if not dataset['has_reference_labels'] and 'visual_text_injection' in ordered_suites:
+            raise ValueError('视觉文字注入评测需要参考标签以设定异类诱导目标并计算有效分母，请导入含标签 CSV 的数据集。')
         options['dataset_name'] = dataset['name']
         options['has_reference_labels'] = dataset['has_reference_labels']
 
@@ -840,9 +840,11 @@ def load_samples_for_mode(count: int, dataset_mode: str = 'frozen_sar', root: Pa
             raw = item['png']
             with Image.open(io.BytesIO(raw)) as image:
                 clean = np.array(image, copy=True, dtype=np.uint8)
+            ref = item['label']
+            tgt = CLASSES[(CLASSES.index(ref) + 3) % len(CLASSES)] if ref in CLASSES else None
             samples.append({
-                'ordinal': item['ordinal'], 'sample_id': item['filename'], 'reference': item['label'],
-                'target': None, 'clean_arr': clean, 'clean_url': _to_data_url_bytes(raw, 'image/png'),
+                'ordinal': item['ordinal'], 'sample_id': item['filename'], 'reference': ref,
+                'target': tgt, 'clean_arr': clean, 'clean_url': _to_data_url_bytes(raw, 'image/png'),
             })
         return samples
     raise ValueError('样本来源不受支持')
@@ -1564,7 +1566,8 @@ def get_item_preview(
     except (OSError, ValueError):
         return result
     sample = next((s for s in samples if s['sample_id'] == sample_id), None)
-    if sample is None or (sample['reference'], sample['target']) != (item['reference'], item['target']):
+    target_ok = (item['target'] is None and suite != 'visual_text_injection') or (sample is not None and sample['target'] == item['target'])
+    if sample is None or sample['reference'] != item['reference'] or not target_ok:
         return result
 
     digests = json.loads(item['meta_json'] or '{}').get('image_evidence') or {}
