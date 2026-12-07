@@ -43,23 +43,28 @@ export const DatasetExplorer: React.FC<{ active: boolean }> = ({ active }) => {
   }, []);
 
   useEffect(() => {
-    if (!active || initialized) return;
-    setInitialized(true);
+    if (!active) return;
     fetch('/api/datasets')
       .then(async (r) => {
         const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(j.error || '开发数据集资料不可用');
+        if (!r.ok) throw new Error(j.error || '数据集资料不可用');
         const list = (j.datasets || []) as DatasetSummary[];
         setDatasets(list);
         if (list.length) {
-          setSelectedDs(list[0].id);
-          void loadBrowse(list[0].id, '', 1);
+          const keep = list.some((d) => d.id === selectedDs) ? selectedDs : list[0].id;
+          if (keep !== selectedDs || !initialized) {
+            setSelectedDs(keep);
+            setCategory('');
+            setPage(1);
+            void loadBrowse(keep, '', 1);
+          }
+          setInitialized(true);
         } else {
           setStatus('暂无已登记数据集');
         }
       })
-      .catch((err) => setStatus(`${err instanceof Error ? err.message : String(err)}（公开仓库不含本地开发图像库）`));
-  }, [active, initialized, loadBrowse]);
+      .catch((err) => setStatus(err instanceof Error ? err.message : String(err)));
+  }, [active, initialized, loadBrowse, selectedDs]);
 
   const activeSummary = datasets.find((d) => d.id === selectedDs) || null;
 
@@ -69,7 +74,7 @@ export const DatasetExplorer: React.FC<{ active: boolean }> = ({ active }) => {
         <div>
           <p className="eyebrow">DATASET EXPLORER</p>
           <h1 id="dataset-browser-title">SAR 数据集浏览</h1>
-          <p className="page-sub">按类别浏览本机已登记的 SAR 开发集样本与来源界定（受保护隔离候选集不在此展示）。</p>
+          <p className="page-sub">按类别浏览本地开发样本、已导入的自有数据集或内置合成演示样本（受保护隔离候选集不在此展示）。</p>
         </div>
       </div>
 

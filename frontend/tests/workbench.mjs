@@ -185,6 +185,29 @@ try {
   await page.getByRole('button', { name: '查看预测与原答' }).click();
   await page.getByText(/参考 未提供.*已解析预测.*原答/).first().waitFor();
   console.log('Passed unlabeled dataset import, prediction observations, and raw-answer drilldown');
+
+  await page.getByRole('button', { name: /研究成果/ }).click();
+  await page.getByRole('heading', { name: '120 图跨架构对抗迁移配对对照' }).waitFor();
+  await page.getByRole('heading', { name: /18 图固定配对防御/ }).waitFor();
+  assert.equal(await page.locator('#latest-results-charts img').count(), 7);
+  console.log('Passed public research overview and 300-DPI chart gallery');
+
+  await page.getByRole('button', { name: /SAR 图像库/ }).click();
+  await page.locator('#browse-dataset option[value="synthetic18"]').waitFor({ state: 'attached' });
+  const dsTexts = await page.locator('#browse-dataset option').allInnerTexts();
+  assert.ok(dsTexts.some((t) => t.includes('内置合成 SAR 演示集')));
+  assert.ok(dsTexts.some((t) => t.includes('Browser user dataset')));
+  await page.locator('#browse-dataset').selectOption('synthetic18');
+  await page.getByText('筛选命中 18 张样本').waitFor();
+  await page.locator('#browse-category').selectOption('ship');
+  await page.getByText('筛选命中 3 张样本').waitFor();
+  console.log('Passed out-of-the-box synthetic & user dataset browser');
+
+  await page.getByRole('button', { name: /实验归档/ }).click();
+  await page.locator('#archive-reader').getByText('2026-12-04 · 固定配对的防护评测').waitFor();
+  await page.locator('.archive-item[data-record-id="2026-11-28"]').click();
+  await page.locator('#archive-reader').getByText(/自然图像退化|横幅/).first().waitFor();
+  console.log('Passed public experiment archive timeline and Markdown reader');
 } finally {
   await browser?.close();
   if (server.exitCode === null) server.kill();

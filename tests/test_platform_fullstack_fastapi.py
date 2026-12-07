@@ -536,6 +536,82 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
             ds2_id = json.loads(buf2.getvalue())['dataset']['id']
             self.assertEqual(cli.main(['datasets', 'delete', ds2_id], db_path=self.db_path, out=_io.StringIO()), 0)
 
+    def test_public_checkout_fallbacks_and_tamper_fail_closed(self):
+        # Missing private runs/ falls back to verified public summaries
+        with patch.object(fastapi_app.latest_results, 'load', side_effect=FileNotFoundError('no private runs')):
+            pub_res = self.client.get('/api/latest-results')
+            self.assertEqual(pub_res.status_code, 200, pub_res.text)
+            payload = pub_res.json()
+            self.assertEqual(payload['source_mode'], 'public_archive')
+            self.assertEqual(payload['cohort120']['total_generated_pairs'], 120)
+            self.assertEqual(payload['defense_ab18']['replay_total_calls'], 1620)
+            self.assertEqual(len(payload['charts']), 7)
+
+        # Tampered private runs/ (ValueError) MUST still fail closed with 503
+        with patch.object(fastapi_app.latest_results, 'load', side_effect=ValueError('tampered hash')):
+            tampered = self.client.get('/api/latest-results')
+            self.assertEqual(tampered.status_code, 503)
+
+        # Chart fallback serves shipped public PNG when private docs/ figure is absent
+        with patch.object(fastapi_app.latest_results, 'chart_bytes', side_effect=FileNotFoundError('fig1')):
+            fig = self.client.get('/api/charts/fig1')
+            self.assertEqual(fig.status_code, 200)
+            self.assertEqual(fig.headers['content-type'], 'image/png')
+
+        # Dataset explorer exposes synthetic18 + imported user datasets even when sar81/sar332 are absent
+        chip = eval_suites.build_synthetic_smoke_samples(6)[0]
+        imported = self.client.post(
+            '/api/user-datasets',
+            json={
+                'name': 'Gallery custom SAR',
+                'labels_csv': 'filename,label\ngallery_ship.png,ship\n',
+                'images': [{'filename': 'gallery_ship.png', 'data_url': chip['clean_url']}],
+            },
+            headers=self.local_headers,
+        ).json()['dataset']
+
+        with patch.object(fastapi_app.datasets, 'summary', side_effect=FileNotFoundError('no raw data')):
+            ds_list = self.client.get('/api/datasets').json()['datasets']
+            ids = [d['id'] for d in ds_list]
+            self.assertIn('synthetic18', ids)
+            self.assertIn(f"user:{imported['id']}", ids)
+
+        synth_page = self.client.get('/api/datasets/synthetic18', params={'category': 'ship', 'page': 1})
+        self.assertEqual(synth_page.status_code, 200)
+        self.assertEqual(synth_page.json()['filtered_total'], 3)
+        self.assertEqual(self.client.get('/api/datasets/synthetic18/images/0').status_code, 200)
+
+        user_page = self.client.get(f"/api/datasets/user:{imported['id']}", params={'category': 'ship', 'page': 1})
+        self.assertEqual(user_page.status_code, 200)
+        self.assertEqual(user_page.json()['filtered_total'], 1)
+        self.assertEqual(self.client.get(f"/api/datasets/user:{imported['id']}/images/0").status_code, 200)
+
+        # Single-image simulator falls back to synthetic chip when sar81 is absent
+        real_simulate = fastapi_app.transform_simulator.simulate
+
+        def simulate_no_raw(index, mode, target='tank', custom_text='', image_data_url=None, image_name=''):
+            if not image_data_url:
+                raise FileNotFoundError('sar81 missing')
+            return real_simulate(index, mode, target, custom_text, image_data_url=image_data_url, image_name=image_name)
+
+        with patch.object(fastapi_app.transform_simulator, 'simulate', side_effect=simulate_no_raw):
+            sim = self.client.get('/api/simulate-transform', params={'index': 0, 'mode': 'speckle_mul', 'target': 'tank'})
+            self.assertEqual(sim.status_code, 200, sim.text)
+            self.assertEqual(sim.json()['source'], 'synthetic_fallback')
+
+        # Public experiment records timeline & reader
+        rec_list = self.client.get('/api/public-records')
+        self.assertEqual(rec_list.status_code, 200)
+        records = rec_list.json()['records']
+        self.assertGreaterEqual(len(records), 10)
+        self.assertEqual(records[0]['id'], '2026-12-04')
+        rec_detail = self.client.get('/api/public-records/2026-12-04')
+        self.assertEqual(rec_detail.status_code, 200)
+        self.assertIn('summary.json', rec_detail.json()['attachments'])
+        self.assertEqual(self.client.get('/api/public-records/not-a-date').status_code, 404)
+        with self.assertRaises(KeyError):
+            fastapi_app.public_showcase.get_public_record('../2026-12-04')
+
 
 if __name__ == '__main__':
     unittest.main()

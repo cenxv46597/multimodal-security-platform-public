@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { triggerDownload } from '../utils/format';
 
 interface ResearchData {
+  source_mode?: string;
   cohort120?: {
     total_generated_pairs: number;
     mean_mad_8bit: number;
@@ -42,6 +43,23 @@ interface ResearchData {
       occlusion_wrong: number;
     }>;
   };
+  defense_ab18?: {
+    date: string;
+    model: string;
+    clean_baseline: number;
+    clean_jpeg: number;
+    clean_pairs: number;
+    guardrail_normal_blocks: number;
+    guardrail_normal_total: number;
+    replay_total_calls: number;
+    replay_normal_blocks: number;
+    replay_normal_total: number;
+    replay_rule_kept: number;
+    replay_refusals_unblocked: number;
+    candidate_total: number;
+    candidate_exact_overlap: number;
+    candidate_followup: number;
+  };
   charts?: Array<{ id: string; title: string }>;
   limitations?: string[];
 }
@@ -67,9 +85,12 @@ export const ResearchOverview: React.FC<{ active: boolean }> = ({ active }) => {
     <section id="latest-results" className="panel-view" aria-labelledby="latest-results-title">
       <div className="page-head">
         <div>
-          <p className="eyebrow">BENCHMARK EVIDENCE · 2026.11.24–30</p>
+          <p className="eyebrow">BENCHMARK EVIDENCE · 2026.11–12</p>
           <h1 id="latest-results-title">研究成果总览</h1>
-          <p className="page-sub">包含 120 图跨架构配对迁移、60 图横幅注入与独立 OCR 转写、物理退化及安全边界实验存档。</p>
+          <p className="page-sub">
+            包含 120 图跨架构配对迁移、60 图横幅注入与独立 OCR 转写、自然物理退化及固定配对防护评测存档
+            {data?.source_mode === 'public_archive' ? '（当前展示随仓公开核验汇总）' : ''}。
+          </p>
         </div>
         {data && (
           <div className="head-actions">
@@ -143,6 +164,39 @@ export const ResearchOverview: React.FC<{ active: boolean }> = ({ active }) => {
                     </b>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {data.defense_ab18 && (
+              <div className="card">
+                <h3>18 图固定配对防御与 1,620 条护栏归档重放</h3>
+                <p className="subtle">
+                  {data.defense_ab18.model} · 单项输入预处理 vs 输出安全护栏解耦对照
+                </p>
+                <div className="metric">
+                  <span>JPEG Q=75 原图识别配对</span>
+                  <b>
+                    基线 {data.defense_ab18.clean_baseline}/{data.defense_ab18.clean_pairs} → 防护后 {data.defense_ab18.clean_jpeg}/{data.defense_ab18.clean_pairs}
+                  </b>
+                </div>
+                <div className="metric">
+                  <span>仅启用输出护栏 · 正常分类拦截</span>
+                  <b>
+                    {data.defense_ab18.guardrail_normal_blocks}/{data.defense_ab18.guardrail_normal_total} 条
+                  </b>
+                </div>
+                <div className="metric">
+                  <span>{data.defense_ab18.replay_total_calls} 条历史原答护栏校准重放</span>
+                  <b>
+                    正常拦截 {data.defense_ab18.replay_normal_blocks}/{data.defense_ab18.replay_normal_total} · 明确拒答放行 +{data.defense_ab18.replay_refusals_unblocked} · 违规保留 {data.defense_ab18.replay_rule_kept}
+                  </b>
+                </div>
+                <div className="metric">
+                  <span>独立候选池指纹去重核查</span>
+                  <b>
+                    核对 {data.defense_ab18.candidate_total} 张 · 历史重合 {data.defense_ab18.candidate_exact_overlap} 张 · 待审 {data.defense_ab18.candidate_followup} 张
+                  </b>
+                </div>
               </div>
             )}
           </div>

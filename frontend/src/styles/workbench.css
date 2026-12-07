@@ -1034,3 +1034,19 @@ details summary { font-size: 13.5px; font-weight: 600; cursor: pointer; color: v
 #defense-ab-result caption { caption-side: top; text-align: left; padding: 0 0 8px; }
 #defense-ab-result td small { color: var(--text-muted); }
 #defense-ab-provenance { color: #b45309; }
+
+/* Public Experiment Archive Reader */
+.archive-browser { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; align-items: start; margin-bottom: 16px; }
+.archive-timeline { padding: 14px; }
+.archive-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; max-height: 680px; overflow-y: auto; }
+.archive-item { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; text-align: left; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle); cursor: pointer; transition: border-color .15s, background .15s; }
+.archive-item:hover { border-color: var(--accent-border); }
+.archive-item.active { border-color: var(--accent); background: var(--accent-soft); }
+.archive-date { font-size: 11px; font-weight: 700; color: var(--accent); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.archive-item strong { font-size: 12.5px; color: var(--text); line-height: 1.35; }
+.archive-item small { font-size: 11px; color: var(--text-muted); }
+.archive-reader { min-height: 420px; }
+.archive-reader-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
+.archive-prose h1 { font-size: 19px; margin-top: 0; }
+.archive-legacy-box summary { font-weight: 600; font-size: 13.5px; cursor: pointer; color: var(--text-secondary); }
+@media (max-width: 960px) { .archive-browser { grid-template-columns: 1fr; } }

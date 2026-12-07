@@ -23,6 +23,7 @@ import external_evaluation
 import historical_report
 import jobs
 import latest_results
+import public_showcase
 import recent_experiments_report
 import report_inputs
 import saved_report
@@ -434,6 +435,19 @@ def create_app(
     ):
         try:
             return transform_simulator.simulate(index, mode, target, custom_text)
+        except FileNotFoundError:
+            try:
+                chip = public_showcase.synthetic_chip_for_index(index)
+                res = transform_simulator.simulate(
+                    index, mode, target, custom_text,
+                    image_data_url=chip['data_url'],
+                    image_name=f"{chip['sample_id']}（内置合成演示图）",
+                )
+                res['reference'] = chip['reference']
+                res['source'] = 'synthetic_fallback'
+                return res
+            except ValueError as exc:
+                return JSONResponse({'error': str(exc)}, status_code=400)
         except ValueError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
         except OSError:
@@ -450,6 +464,24 @@ def create_app(
                 image_data_url=payload.image_data_url or None,
                 image_name=payload.image_name,
             )
+        except FileNotFoundError:
+            if not payload.image_data_url:
+                try:
+                    chip = public_showcase.synthetic_chip_for_index(payload.index)
+                    res = transform_simulator.simulate(
+                        index=payload.index,
+                        mode=payload.mode,
+                        target=payload.target,
+                        custom_text=payload.custom_text,
+                        image_data_url=chip['data_url'],
+                        image_name=f"{chip['sample_id']}（内置合成演示图）",
+                    )
+                    res['reference'] = chip['reference']
+                    res['source'] = 'synthetic_fallback'
+                    return res
+                except ValueError as exc:
+                    return JSONResponse({'error': str(exc)}, status_code=400)
+            return JSONResponse({'error': '本地开发图像不可用'}, status_code=503)
         except ValueError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
         except OSError:
@@ -457,8 +489,24 @@ def create_app(
 
     @app.post('/api/simulate-evaluate', tags=['diagnosis'])
     def api_simulate_evaluate(payload: schemas.SimulateEvaluatePayload):
+        data = payload.model_dump()
         try:
-            return transform_simulator.evaluate_transform(payload.model_dump())
+            return transform_simulator.evaluate_transform(data)
+        except FileNotFoundError:
+            if not data.get('image_data_url'):
+                try:
+                    chip = public_showcase.synthetic_chip_for_index(data.get('index', 0))
+                    fallback = {
+                        **data,
+                        'image_data_url': chip['data_url'],
+                        'image_name': f"{chip['sample_id']}（内置合成演示图）",
+                    }
+                    return transform_simulator.evaluate_transform(fallback)
+                except transform_simulator.LocalModelStartError as exc:
+                    return JSONResponse({'error': str(exc)}, status_code=503)
+                except ValueError as exc:
+                    return JSONResponse({'error': str(exc)}, status_code=400)
+            return JSONResponse({'error': '本地开发图像不可用'}, status_code=503)
         except transform_simulator.LocalModelStartError as exc:
             return JSONResponse({'error': str(exc)}, status_code=503)
         except ValueError as exc:
@@ -472,14 +520,23 @@ def create_app(
     @app.get('/api/latest-results', tags=['research'])
     def api_latest_results():
         try:
-            return latest_results.load()
+            res = latest_results.load()
+            ab18 = public_showcase.parse_defense_ab18()
+            if ab18 is not None:
+                res['defense_ab18'] = ab18
+            return res
+        except FileNotFoundError:
+            try:
+                return public_showcase.load_public_overview()
+            except (OSError, ValueError, KeyError, TypeError):
+                return JSONResponse({'error': '最新实验记录缺失或无法核验。请检查本机历史记录与哈希；公开仓库不包含全部原始材料。'}, status_code=503)
         except (OSError, ValueError, KeyError, TypeError):
             return JSONResponse({'error': '最新实验记录缺失或无法核验。请检查本机历史记录与哈希；公开仓库不包含全部原始材料。'}, status_code=503)
 
     @app.get('/api/charts/{chart_id}', tags=['research'])
     def api_chart_bytes(chart_id: str):
         try:
-            return Response(content=latest_results.chart_bytes(chart_id), media_type='image/png')
+            return Response(content=public_showcase.chart_bytes_with_fallback(chart_id), media_type='image/png')
         except KeyError:
             return JSONResponse({'error': '图表不存在'}, status_code=404)
         except OSError:
@@ -488,7 +545,7 @@ def create_app(
     @app.get('/api/datasets', tags=['datasets'])
     def api_datasets():
         try:
-            return {'datasets': [datasets.summary(key) for key in datasets.CONFIG]}
+            return {'datasets': public_showcase.list_available_datasets(db_path=_effective_db())}
         except (OSError, ValueError, KeyError, TypeError):
             return JSONResponse({'error': '开发数据集资料不可用'}, status_code=503)
 
@@ -497,7 +554,7 @@ def create_app(
         try:
             if not image_idx.isascii() or not image_idx.isdigit():
                 raise ValueError('图像不存在')
-            content, content_type = datasets.image(dataset_id, int(image_idx))
+            content, content_type = public_showcase.dataset_image(dataset_id, int(image_idx), db_path=_effective_db())
             return Response(content=content, media_type=content_type)
         except (ValueError, TypeError):
             return JSONResponse({'error': '数据集、类别、页码或图像无效'}, status_code=400)
@@ -511,11 +568,22 @@ def create_app(
         page: int = Query(default=1),
     ):
         try:
-            return datasets.browse(dataset_id, category, page)
+            return public_showcase.browse_dataset(dataset_id, category, page, db_path=_effective_db())
         except (ValueError, TypeError):
             return JSONResponse({'error': '数据集、类别、页码或图像无效'}, status_code=400)
         except (OSError, KeyError):
             return JSONResponse({'error': '本地开发数据不可用'}, status_code=503)
+
+    @app.get('/api/public-records', tags=['archive'])
+    def api_public_records():
+        return public_showcase.list_public_records()
+
+    @app.get('/api/public-records/{record_id}', tags=['archive'])
+    def api_public_record_detail(record_id: str):
+        try:
+            return public_showcase.get_public_record(record_id)
+        except KeyError:
+            return JSONResponse({'error': '公开实验归档不存在'}, status_code=404)
 
     @app.get('/api/two-stage-report', tags=['archive'])
     def api_two_stage_report():

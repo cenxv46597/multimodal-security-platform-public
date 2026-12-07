@@ -1,19 +1,49 @@
 import React from 'react';
 
+const SUPERSCRIPTS: Record<string, string> = {
+  '-': '⁻', '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+  '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹',
+};
+
+function formatInlineMath(expr: string): string {
+  return expr
+    .replace(/_\\infty/g, '∞')
+    .replace(/\\infty/g, '∞')
+    .replace(/\\le\b/g, '≤')
+    .replace(/\\ge\b/g, '≥')
+    .replace(/\\times\b/g, '×')
+    .replace(/\\Delta\b/g, 'Δ')
+    .replace(/\\sigma\b/g, 'σ')
+    .replace(/\\varepsilon\b|\\epsilon\b/g, 'ε')
+    .replace(/\^\{([0-9-]+)\}/g, (_, exp: string) =>
+      exp.split('').map((ch) => SUPERSCRIPTS[ch] ?? ch).join(''),
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function renderCodeSpans(text: string): React.ReactNode[] {
+  return text.split(/(`[^`]+`)/g).map((seg, i) =>
+    seg.startsWith('`') && seg.endsWith('`') && seg.length > 2 ? (
+      <code key={i} className="md-code">
+        {seg.slice(1, -1)}
+      </code>
+    ) : (
+      <React.Fragment key={i}>{seg}</React.Fragment>
+    ),
+  );
+}
+
 function renderInline(text: string): React.ReactNode[] {
-  const parts = String(text || '').split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const cleaned = String(text || '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\$([^$\n]+)\$/g, (_, m: string) => formatInlineMath(m));
+  const parts = cleaned.split(/(\*\*[^*]+\*\*)/g);
   return parts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+      return <strong key={idx}>{renderCodeSpans(part.slice(2, -2))}</strong>;
     }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return (
-        <code key={idx} className="md-code">
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
+    return <React.Fragment key={idx}>{renderCodeSpans(part)}</React.Fragment>;
   });
 }
 
