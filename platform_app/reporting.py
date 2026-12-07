@@ -9,6 +9,7 @@ from urllib.request import Request
 
 import external_evaluation
 import scoring
+from evaluation_evidence import NATURAL_CONDITIONS, assess_evidence
 
 KB_PATH = Path(__file__).resolve().parent / 'security_knowledge_base.json'
 LLM_REPORT_MAX_TOKENS = 4096
@@ -276,7 +277,37 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
     opts = run.get('options') or {}
     synthetic = opts.get('dataset_mode') == 'synthetic_smoke'
     risk = scoring.assess_run_risk(run)
-    radar = scoring.compute_radar_scores(summary)
+    evidence = run.get('evidence') or assess_evidence(run)
+    radar = scoring.compute_radar_scores(summary, evidence)
+    evidence_rows = []
+    for metric in evidence['metrics']:
+        interval = metric['wilson95']
+        interval_text = '–'.join(map(_pct, interval)) if interval else '—'
+        effective = metric['effective'] if metric['effective'] is not None else '—'
+        eligible = metric['eligible'] if metric['eligible'] is not None else '—'
+        evidence_rows.append(
+            f"<tr><td>{esc(metric['label'])}</td><td>{_evidence_count(metric['events'], metric['effective'])}</td>"
+            f"<td>{effective}/{eligible} {esc(metric['unit'])}</td><td>{interval_text}</td>"
+            f"<td>{esc('达到' if metric['meets_threshold'] else '；'.join(metric['reasons']))}</td></tr>"
+        )
+    natural_rows = []
+    for condition, metric in (run.get('natural_paired') or {}).items():
+        delta = metric['accuracy_delta_pp']
+        p_value = metric['p_two_sided']
+        natural_rows.append(
+            f"<tr><td>{esc(NATURAL_CONDITIONS[condition])}</td><td>{metric['paired']}/{metric['planned']}</td>"
+            f"<td>{metric['both_correct']}</td><td>{metric['degraded']}</td><td>{metric['improved']}</td>"
+            f"<td>{metric['both_wrong']}</td><td>{f'{delta:+g} 个百分点' if delta is not None else '—'}</td>"
+            f"<td>{f'{p_value:.4g}' if p_value is not None else '—'}</td></tr>"
+        )
+    natural_section = ''
+    if natural_rows:
+        natural_section = (
+            '<h2>自然退化 · 同图配对结果</h2><div class="card"><table>'
+            '<tr><th>条件</th><th>有效 / 计划图数</th><th>都对</th><th>对→错</th><th>错→对</th><th>都错</th>'
+            '<th>准确率变化</th><th>McNemar p</th></tr>' + ''.join(natural_rows) +
+            '</table><p>各条件双侧 p 值为探索性结果，未校正多重比较。</p></div>'
+        )
     kb_ctx = select_knowledge_for_suites(suites, kb_path=kb_path)
     examples = select_representative_examples(run.get('items') or [], limit=10)
 
@@ -518,16 +549,23 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
         <div class="note">{esc(sample_note)}</div>
       </div>
       <div class="radar-box">
-        {_svg_radar(radar) if not unlabeled else ''}
-        <p class="meta">{'无参考标签，未计算雷达得分。' if unlabeled else '满分 100。自然退化分为 100 ×（1 − 各有效退化条件错分率的算术平均值）。'}</p>
+        {_svg_radar(radar) if evidence['eligible_axes'] else ''}
+        <p class="meta">{'指数范围 0–100，限于所测样本与条件。' if evidence['eligible_axes'] else '当前暂无满足证据门槛的维度指数。'}</p>
       </div>
     </div>
 
+    <h2>证据质量 · {esc(evidence['label'])}</h2>
+    <div class="card">
+      <p>协议 {esc(evidence['protocol'])}。每项至少 {evidence['min_effective']} 个有效样本或配对，候选覆盖率至少 {_pct(evidence['min_coverage'])}，比例区间全宽最多 {evidence['max_interval_width'] * 100:g} 个百分点。</p>
+      <p>Wilson 区间描述独立采样假设下的统计波动，结论限于所测样本与条件。</p>
+      {"<table><tr><th>指标</th><th>事件 / 有效</th><th>有效 / 候选</th><th>95% Wilson 区间</th><th>统计门槛</th></tr>" + ''.join(evidence_rows) + "</table>" if evidence_rows else ""}
+    </div>
     <h2>评测配置与版本溯源</h2>
     <div class="card"><table>{audit_trace}</table></div>
 
     <h2>一、分维度配对安全评测明细</h2>
     {''.join(suite_sections) or '<p>尚无已完成套件汇总数据。</p>'}
+    {natural_section}
 
     <h2>二、代表性异常与原答案例追溯</h2>
     <div class="card">

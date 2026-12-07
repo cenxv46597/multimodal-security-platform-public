@@ -37,15 +37,11 @@ def _check_gate_threshold(risk_level: str, fail_on: str) -> bool:
     return RISK_RANK.get(risk_level, 0) >= RISK_RANK.get(fail_on, 99)
 
 
-def _is_synthetic_run(run: dict) -> bool:
-    return (run.get('options') or {}).get('dataset_mode') == 'synthetic_smoke'
-
-
 def _emit_gate_result(run: dict, fail_on: str, out, *, evaluation: bool = False) -> int:
     risk = scoring.assess_run_risk(run)
     if risk['level'] == 'unknown':
         print('[SAR-SecGate INDETERMINATE] 证据不足，无法通过门禁。', file=out)
-        exit_code = 0 if evaluation and fail_on == 'none' and _is_synthetic_run(run) else 1
+        exit_code = 0 if evaluation and fail_on == 'none' else 1
     else:
         blocked = _check_gate_threshold(risk['level'], fail_on)
         verdict = 'SKIPPED' if fail_on == 'none' else 'FAILED' if blocked else 'PASSED'
@@ -306,7 +302,7 @@ def cmd_eval(args, call_fn=None, db_path: Path = None, out=sys.stdout) -> int:
     }
     default_suites = (
         ('natural_corruption',)
-        if dataset_mode in ('synthetic_smoke', 'user_sar')
+        if dataset_mode in ('synthetic_smoke', 'user_sar') or count in eval_suites.EXTENDED_FROZEN_COUNTS
         else eval_suites.SUITE_ORDER
     )
     suites = [s.strip() for s in args.suites.split(',') if s.strip()] if args.suites is not None else list(default_suites)

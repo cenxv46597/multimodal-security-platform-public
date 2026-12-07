@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { triggerDownload } from '../utils/format';
 import { SafeMarkdown } from './SafeMarkdown';
 
@@ -33,17 +33,22 @@ export const ExperimentArchive: React.FC = () => {
   const [detail, setDetail] = useState<PublicRecordDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const detailRequest = useRef<AbortController | null>(null);
 
   const openRecord = useCallback(async (id: string) => {
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
     setSelectedId(id);
+    setDetail(null);
     setError('');
     try {
-      const resp = await fetch(`/api/public-records/${encodeURIComponent(id)}`);
+      const resp = await fetch(`/api/public-records/${encodeURIComponent(id)}`, { signal: controller.signal });
       const body = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(body.error || '读取实验记录失败');
-      setDetail(body as PublicRecordDetail);
+      if (!controller.signal.aborted) setDetail(body as PublicRecordDetail);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -57,7 +62,7 @@ export const ExperimentArchive: React.FC = () => {
         if (cancelled) return;
         setRecords(list);
         if (list.length > 0) {
-          await openRecord(list[0].id);
+          void openRecord(list[0].id);
         }
       })
       .catch((err) => {
@@ -68,6 +73,7 @@ export const ExperimentArchive: React.FC = () => {
       });
     return () => {
       cancelled = true;
+      detailRequest.current?.abort();
     };
   }, [openRecord]);
 
@@ -104,6 +110,7 @@ export const ExperimentArchive: React.FC = () => {
                     type="button"
                     data-record-id={rec.id}
                     className={`archive-item${isSelected ? ' active' : ''}`}
+                    aria-pressed={isSelected}
                     onClick={() => void openRecord(rec.id)}
                   >
                     <span className="archive-date">{rec.date}</span>
@@ -144,9 +151,7 @@ export const ExperimentArchive: React.FC = () => {
                   <SafeMarkdown markdown={detail.markdown} />
                 </div>
               </>
-            ) : (
-              <p className="subtle">请选择左侧任意一期实验记录查看详情。</p>
-            )}
+            ) : !error && <p className="subtle">正在读取实验记录…</p>}
           </article>
         </div>
       ) : null}

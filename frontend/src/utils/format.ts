@@ -101,6 +101,32 @@ export function buildEvalMarkdown(run: EvalRun): string {
       : '- 离线迁移资产来源未记录', '');
   }
   if (run.error) lines.push(`> 备注 / 错误信息：${run.error}`, '');
+  if (run.evidence) {
+    lines.push(
+      `## 证据质量 · ${run.evidence.label}`, '',
+      `协议 \`${run.evidence.protocol}\`。Wilson 区间描述独立采样假设下的统计波动，结论限于所测样本与条件。`,
+      ...run.evidence.reasons,
+      '',
+    );
+    for (const metric of run.evidence.metrics) {
+      const observed = metric.events != null && metric.effective ? `${metric.events}/${metric.effective}` : '—';
+      const interval = metric.wilson95 ? metric.wilson95.map(pct).join('–') : '—';
+      lines.push(`- ${metric.label}：${observed}，有效/候选 ${metric.effective ?? '—'}/${metric.eligible ?? '—'} ${metric.unit}，95% Wilson 区间 ${interval}；${metric.reasons.join('；') || '达到统计门槛'}`);
+    }
+    lines.push('');
+  }
+  if (run.natural_paired) {
+    lines.push(
+      '## 自然退化 · 同图配对结果',
+      '',
+      '| 条件 | 有效/计划图数 | 都对 | 对→错 | 错→对 | 都错 | 准确率变化（百分点） | McNemar p |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    );
+    for (const [key, row] of Object.entries(run.natural_paired)) {
+      lines.push(`| ${NATURAL_CONDITION_LABELS[key] ?? key} | ${row.paired}/${row.planned} | ${row.both_correct} | ${row.degraded} | ${row.improved} | ${row.both_wrong} | ${row.accuracy_delta_pp ?? '—'} | ${fmtP(row.p_two_sided)} |`);
+    }
+    lines.push('', '各条件双侧 p 值为探索性结果，未校正多重比较。', '');
+  }
   if (run.llm_report?.markdown) {
     lines.push(
       `> 以下分析正文由大语言模型 \`${run.llm_report.llm_model}\` 基于本次实测结构化数据自动撰写：`,

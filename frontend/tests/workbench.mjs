@@ -84,6 +84,11 @@ try {
   await page.goForward();
   await page.waitForURL(`**/evaluations/${runId}`);
   await page.getByRole('heading', { name: /评测结果 · Browser polling model/ }).waitFor();
+  await page.getByRole('heading', { name: '证据质量 · 仅验证流程' }).waitFor();
+  await page.getByRole('columnheader', { name: '95% Wilson 区间' }).waitFor();
+  assert.equal(await page.locator('#eval-radar-wrap').count(), 0);
+  await page.getByRole('heading', { name: '自然退化 · 同图配对结果' }).waitFor();
+  await page.getByRole('columnheader', { name: '错→对', exact: true }).waitFor();
   console.log('Passed history search, detail navigation, and SSE polling recovery');
 
   await page.getByRole('button', { name: /多模型对比/ }).click();
@@ -130,9 +135,34 @@ try {
   await page.waitForFunction(() => document.querySelector('#sim-status')?.textContent?.includes('单图配对诊断完成'));
   console.log('Passed verified image drilldown, handoff, and single-image diagnosis');
 
+  await page.locator('#sim-upload-clear').click();
+  await page.locator('#sim-redteam-preset').selectOption('classify');
+  await page.getByRole('button', { name: '预览图像变化' }).click();
+  const syntheticCaption = page.locator('#sim-preview').getByText(/内置合成演示图.*参考 ship/);
+  await syntheticCaption.waitFor();
+  await page.getByRole('button', { name: '运行单图诊断' }).click();
+  await page.locator('#sim-eval-result .pill').filter({ hasText: /^correct$/ }).first().waitFor();
+  await syntheticCaption.waitFor();
+  console.log('Passed synthetic diagnosis source and reference labels');
+
   await page.getByRole('button', { name: /模型安全评测/ }).click();
   await page.locator('#eval-toggle-new').click();
+  await page.locator('#eval-dataset-mode').selectOption('frozen_sar');
+  await page.locator('#eval-count').selectOption('6');
+  await page.locator('#eval-transfer-source').getByText('SARChat-mPLUG-Owl3-1B', { exact: true }).waitFor();
+  await page.locator('#eval-transfer-source').getByText(/资产版本 mplug_single16/).waitFor();
+  await page.locator('#eval-count').selectOption('60');
+  await page.getByText(/预计总调用次数：300 次/).waitFor();
+  await page.locator('#eval-count').selectOption('120');
+  await page.getByText(/预计总调用次数：600 次/).waitFor();
+  assert.equal(await page.locator('#eval-suites input:checked').count(), 1);
+  await page.locator('#eval-dataset-mode').selectOption('synthetic_smoke');
+  assert.equal(await page.locator('#eval-count option').count(), 2);
+  assert.equal(await page.locator('#eval-count').inputValue(), '18');
   await page.locator('#eval-dataset-mode').selectOption('user_sar');
+  await page.getByText('规划自然退化评测样本', { exact: true }).click();
+  await page.getByText('97 个有效配对', { exact: true }).waitFor();
+  await page.getByText(/130 张独立图像.*650 次调用/).waitFor();
   assert.equal(await page.locator('#eval-start').isEnabled(), false);
   await page.getByRole('button', { name: '导入图片和标签' }).click();
   await page.locator('#user-dataset-name').fill('Browser user dataset');
@@ -207,6 +237,32 @@ try {
   await page.locator('#archive-reader').getByText('2026-12-04 · 固定配对的防护评测').waitFor();
   await page.locator('.archive-item[data-record-id="2026-11-28"]').click();
   await page.locator('#archive-reader').getByText(/自然图像退化|横幅/).first().waitFor();
+
+  const slowArchive = '**/api/public-records/2026-12-04';
+  const heldRequest = page.waitForRequest((request) => request.url().endsWith('/api/public-records/2026-12-04'));
+  let releaseArchive;
+  const archiveGate = new Promise((resolve) => { releaseArchive = resolve; });
+  await page.route(slowArchive, async (route) => {
+    await archiveGate;
+    await route.continue().catch(() => {});
+  });
+  const archiveReader = page.locator('#archive-reader');
+  const novemberArchive = page.locator('.archive-item[data-record-id="2026-11-28"]');
+  try {
+    await page.locator('.archive-item[data-record-id="2026-12-04"]').click();
+    await heldRequest;
+    await archiveReader.getByText('正在读取实验记录…').waitFor();
+    assert.equal(await archiveReader.getByRole('button', { name: /下载/ }).count(), 0);
+    const cancelled = page.waitForEvent('requestfailed', {
+      predicate: (request) => request.url().endsWith('/api/public-records/2026-12-04'),
+    });
+    await novemberArchive.click();
+    await cancelled;
+    await archiveReader.getByText('2026-11-28', { exact: true }).first().waitFor();
+  } finally {
+    releaseArchive();
+  }
+  assert.equal(await novemberArchive.getAttribute('aria-pressed'), 'true');
   console.log('Passed public experiment archive timeline and Markdown reader');
 } finally {
   await browser?.close();

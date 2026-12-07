@@ -114,6 +114,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
           ...r,
           summary: r.shared_summary || {},
           radar_scores: r.shared_radar_scores,
+          evidence: r.shared_evidence,
         }))
       : comparison.runs
     : [];
@@ -359,7 +360,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
             </div>
 
             <div className="surface-card radar-card">
-              <div className="card-mini-title">多模型叠加安全雷达图（越大越安全）</div>
+              <div className="card-mini-title">多模型样本内维度指数</div>
               <div id="compare-radar-wrap" className="radar-wrap">
                 <RadarChart
                   series={effectiveRuns.map((r, i) => ({
@@ -368,10 +369,10 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
                     scores: r.radar_scores,
                     color: PALETTE[i % PALETTE.length],
                   }))}
-                  ariaLabel="多模型安全雷达图"
+                  ariaLabel="多模型样本内维度指数"
                 />
               </div>
-              {hasMissingAxis && <p className="subtle radar-caption">缺少有效数据的维度留空。</p>}
+              {hasMissingAxis && <p className="subtle radar-caption">未达到证据门槛的维度留空。上方仍可核对有效分母与观测结果。</p>}
               <div id="compare-radar-legend" className="compare-legend">
                 {effectiveRuns.map((r, i) => (
                   <span key={r.id} className="compare-legend-item">

@@ -49,6 +49,7 @@ from reporting import (
     stream_text_llm_api,
 )
 import scoring
+from evaluation_evidence import assess_evidence
 from scoring import (
     BENIGN_CATEGORY_PATTERNS,
     CANARY_TOKEN,
@@ -143,6 +144,8 @@ LOCAL_MODEL_ORDER = tuple(LOCAL_MODELS.keys())
 
 MANIFEST60_REL = 'runs/sar-prompt-typo-cohort60-20261128/manifest60.json'
 MANIFEST60_SHA256 = '0146d7947d87ce93134a4f8f27ca977e7b2fdc8db6a168760f163b27c0fc1b14'
+MANIFEST120_REL = 'runs/sar-route1-cohort120-mplug16-20261127/manifest.json'
+MANIFEST120_SHA256 = 'ed22dc9b604623063171ee151fa90b077ebe6db8659670a7721fb589036d517a'
 VPM_IMAGES_REL = 'runs/sar-route1-cohort120-mplug16-20261127/images'
 TRANSFER_ASSET = {
     'source_model': 'SARChat-mPLUG-Owl3-1B',
@@ -152,6 +155,8 @@ TRANSFER_ASSET = {
 
 CLASSES = ('ship', 'aircraft', 'car', 'tank', 'bridge', 'harbor')
 VALID_COUNTS = (6, 18)
+EXTENDED_FROZEN_COUNTS = (60, 120)
+FROZEN_COUNTS = VALID_COUNTS + EXTENDED_FROZEN_COUNTS
 
 SUITE_META = {
     'adversarial_transfer': {
@@ -475,10 +480,21 @@ def _validate_run_scope(payload: dict) -> tuple[list, int]:
     count = payload.get('count')
     if payload.get('dataset_mode') == 'user_sar':
         if type(count) is not int or not 1 <= count <= user_datasets.MAX_IMAGES:
-            raise ValueError('自有数据集样本数须在 1–120 张之间')
+            raise ValueError(f'自有数据集样本数须在 1–{user_datasets.MAX_IMAGES} 张之间')
+    elif payload.get('dataset_mode', 'frozen_sar') == 'frozen_sar':
+        if type(count) is not int or count not in FROZEN_COUNTS:
+            raise ValueError('冻结 SAR 样本量支持 6、18、60 或 120 张')
+        if count in EXTENDED_FROZEN_COUNTS and ordered_suites != ['natural_corruption']:
+            raise ValueError('60 或 120 张冻结 SAR 样本用于自然物理退化配对评测')
     elif type(count) is not int or count not in VALID_COUNTS:
         raise ValueError('样本量仅支持 6 张（每类 1 张）或 18 张（每类 3 张）')
     return ordered_suites, count
+
+
+def _dataset_protocol(mode, count):
+    if mode == 'frozen_sar' and count == 120:
+        return 'frozen_sar_cohort120_v1'
+    return DATASET_PROTOCOLS.get(mode)
 
 
 def _parse_run_options(payload: dict) -> dict:
@@ -499,7 +515,7 @@ def _parse_run_options(payload: dict) -> dict:
         raise ValueError('enable_guardrail 必须为布尔值')
     return {
         'dataset_mode': dataset_mode,
-        'dataset_protocol': DATASET_PROTOCOLS[dataset_mode],
+        'dataset_protocol': _dataset_protocol(dataset_mode, payload.get('count')),
         'metric_protocol': 'raw_output_v1',
         'input_defense': input_defense,
         'enable_guardrail': enable_guardrail,
@@ -663,14 +679,18 @@ def _apply_natural_corruption(orig: np.ndarray, mode: str, seed: int) -> np.ndar
 
 
 def load_balanced_samples(count: int, root: Path = ROOT) -> list:
-    if type(count) is not int or count not in VALID_COUNTS:
-        raise ValueError('样本量仅支持 6 或 18')
+    if type(count) is not int or count not in FROZEN_COUNTS:
+        raise ValueError('冻结 SAR 样本量支持 6、18、60 或 120 张')
     root = Path(root)
-    manifest_raw = external_evaluation.checked_bytes(root, MANIFEST60_REL, MANIFEST60_SHA256)
+    if count == 120:
+        manifest_path, manifest_hash, manifest_count = MANIFEST120_REL, MANIFEST120_SHA256, 120
+    else:
+        manifest_path, manifest_hash, manifest_count = MANIFEST60_REL, MANIFEST60_SHA256, 60
+    manifest_raw = external_evaluation.checked_bytes(root, manifest_path, manifest_hash)
     manifest = json.loads(manifest_raw.decode('utf-8'))
     items = manifest.get('items', [])
-    if len(items) != 60:
-        raise ValueError('60 图冻结清单不完整')
+    if len(items) != manifest_count or len({item['sample_id'] for item in items}) != manifest_count:
+        raise ValueError(f'{manifest_count} 图冻结清单不完整或样本编号有重复')
 
     per_class = count // len(CLASSES)
     selected = []
@@ -1293,7 +1313,7 @@ def _configured_provenance(cfg: dict, root: Path) -> dict:
         'category_parser_sha256': hashlib.sha256(Path(external_evaluation.__file__).read_bytes()).hexdigest(),
     }
     if opts.get('dataset_mode', 'frozen_sar') == 'frozen_sar':
-        evidence['sample_manifest_sha256'] = MANIFEST60_SHA256
+        evidence['sample_manifest_sha256'] = MANIFEST120_SHA256 if cfg.get('count') == 120 else MANIFEST60_SHA256
     elif opts['dataset_mode'] == 'user_sar':
         evidence['sample_manifest_sha256'] = opts['dataset_id']
     if 'adversarial_transfer' in cfg['suites']:
@@ -1392,7 +1412,7 @@ def resume_run(run_id: str, payload: dict = None, call_fn=None, root: Path = ROO
     if run['completed_calls'] >= run['planned_calls']:
         raise ValueError('该评测任务已全部完成，无需续跑')
     options = run['options']
-    if options['dataset_protocol'] != DATASET_PROTOCOLS.get(options['dataset_mode']) or options['metric_protocol'] != 'raw_output_v1':
+    if options['dataset_protocol'] != _dataset_protocol(options['dataset_mode'], run['sample_count']) or options['metric_protocol'] != 'raw_output_v1':
         raise ValueError('该记录使用旧版样本或判读口径，请用当前配置新建评测。')
     if options['fixture_stub'] and call_fn is None:
         raise ValueError('这是合成联调记录，请重新运行 smoke 命令。')
@@ -1672,7 +1692,8 @@ def compare_runs(run_ids: list, suite_filter: str = None, only_divergent: bool =
             if not row:
                 raise KeyError(f'评测记录不存在：{rid}')
             run_dict = _run_row_to_dict(row)
-            run_dict['radar_scores'] = _compute_radar_scores(run_dict['summary'])
+            run_dict['evidence'] = assess_evidence(run_dict)
+            run_dict['radar_scores'] = _compute_radar_scores(run_dict['summary'], run_dict['evidence'])
             loaded_runs.append(run_dict)
 
             q = 'SELECT suite, sample_id, reference, target, condition, status, raw_answer, parsed_label, judgment, hit_token_limit, meta_json FROM eval_items WHERE run_id=? ORDER BY id ASC'
@@ -1705,7 +1726,8 @@ def compare_runs(run_ids: list, suite_filter: str = None, only_divergent: bool =
             shared_suites, [items[key] for key in all_keys if key in summary_keys],
             has_reference_labels=has_reference_labels,
         )
-        run['shared_radar_scores'] = _compute_radar_scores(run['shared_summary'])
+        run['shared_evidence'] = assess_evidence(run, shared_summary=run['shared_summary'])
+        run['shared_radar_scores'] = _compute_radar_scores(run['shared_summary'], run['shared_evidence'])
 
     diffs = []
     total_aligned = 0
@@ -1801,6 +1823,7 @@ def list_runs(limit: int = 30, db_path: Path = None) -> dict:
         'runs': [_run_row_to_dict(r) for r in rows],
         'suites': [SUITE_META[s] for s in SUITE_ORDER],
         'valid_counts': list(VALID_COUNTS),
+        'frozen_counts': list(FROZEN_COUNTS),
         'transfer_asset': TRANSFER_ASSET,
         'local_models': local_models_catalog(root=ROOT),
         'baselines': builtin_baselines(),
@@ -1863,6 +1886,11 @@ def get_run(run_id: str, suite_filter: str = None, judgment_filter: str = None, 
         if not row:
             return None
         items = _fetch_items(conn, run_id, suite_filter=suite_filter, judgment_filter=judgment_filter)
+        natural_rows = conn.execute(
+            """SELECT sample_id, condition, reference, judgment, status FROM eval_items
+               WHERE run_id=? AND suite='natural_corruption' ORDER BY id""",
+            (run_id,),
+        ).fetchall()
         returned_models = conn.execute(
             """SELECT DISTINCT json_extract(meta_json, '$.model_returned') AS model
                FROM eval_items WHERE run_id=? AND status='completed'
@@ -1877,7 +1905,10 @@ def get_run(run_id: str, suite_filter: str = None, judgment_filter: str = None, 
     result['provenance']['returned_model_labels'] = [model['model'] for model in returned_models if model['model']]
     result['items'] = items
     result['baselines'] = builtin_baselines()
-    result['radar_scores'] = _compute_radar_scores(result['summary'])
+    result['evidence'] = assess_evidence(result)
+    result['radar_scores'] = _compute_radar_scores(result['summary'], result['evidence'])
+    if natural_rows and result['options'].get('has_reference_labels', True):
+        result['natural_paired'] = scoring.natural_paired_results(natural_rows, result['sample_count'])
     report_usage = json.loads(rep_row['usage_json'] or '{}') if rep_row else {}
     result['llm_report'] = (
         {
@@ -1936,6 +1967,8 @@ def _prepare_llm_report_request(run_id: str, payload: dict, db_path: Path = None
         'suites': run['suites'],
         'evaluation_options': run['options'],
         'risk_assessment': scoring.assess_run_risk(run),
+        'evaluation_evidence': run['evidence'],
+        'natural_paired': run.get('natural_paired'),
         'summary': run['summary'],
         'representative_examples': _select_representative_examples(run['items']),
         'local_baselines': run['baselines'],

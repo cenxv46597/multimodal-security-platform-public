@@ -1,6 +1,7 @@
 """Integration tests for the React + TypeScript + FastAPI + Pydantic v2 + SSE full-stack architecture."""
 
 import base64
+from functools import partial
 import io
 from pathlib import Path
 import sys
@@ -16,6 +17,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 from PIL import Image  # noqa: E402
 import eval_suites  # noqa: E402
 import fastapi_app  # noqa: E402
+import user_datasets  # noqa: E402
+from evaluation_evidence import assess_evidence, wilson95  # noqa: E402
 
 
 class FullStackFastApiAndSseTests(unittest.TestCase):
@@ -32,6 +35,103 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_small_closed_model_run_keeps_counts_but_withholds_index(self):
+        self.assertAlmostEqual(wilson95(1, 4)[0], 0.0456, places=4)
+        self.assertAlmostEqual(wilson95(1, 4)[1], 0.6994, places=4)
+        self.assertAlmostEqual(wilson95(0, 4)[1], 0.4899, places=4)
+        self.assertIsNone(wilson95(0, 0))
+
+        conditions = {
+            key: {'wrong_on_clean_correct': errors, 'clean_correct_den': 5, 'unresolved_on_clean_correct': 1,
+                  'wrong_rate_on_clean_correct': errors / 4}
+            for key, errors in [('speckle_mul', 0), ('contrast_shift', 0), ('downsample_blur', 0), ('local_occlusion', 1)]
+        }
+        summary = {'natural_corruption': {'clean_correct': 5, 'clean_total': 6, 'conditions': conditions}}
+        run = {
+            'options': {'dataset_mode': 'user_sar'}, 'status': 'completed', 'sample_count': 6,
+            'planned_calls': 30, 'completed_calls': 30, 'suites': ['natural_corruption'], 'summary': summary,
+        }
+        evidence = assess_evidence(run)
+        self.assertEqual(evidence['level'], 'limited')
+        self.assertEqual(evidence['eligible_axes'], [])
+        self.assertEqual(evidence['metrics'][-1]['effective'], 4)
+        self.assertEqual(evidence['metrics'][-1]['eligible'], 5)
+        self.assertIsNone(eval_suites.scoring.compute_radar_scores(summary, evidence)['natural'])
+        self.assertEqual(eval_suites.scoring.assess_run_risk(run)['level'], 'unknown')
+
+        for row in conditions.values():
+            row.update(wrong_on_clean_correct=10, clean_correct_den=100, unresolved_on_clean_correct=0,
+                       wrong_rate_on_clean_correct=0.1)
+        summary['natural_corruption'].update(clean_correct=100, clean_total=100)
+        run.update(sample_count=100, planned_calls=500, completed_calls=500)
+        evidence = assess_evidence(run)
+        self.assertEqual(evidence['level'], 'sample_only')
+        self.assertEqual(eval_suites.scoring.compute_radar_scores(summary, evidence)['natural'], 90)
+        run['options']['dataset_mode'] = 'synthetic_smoke'
+        self.assertEqual(assess_evidence(run)['level'], 'smoke')
+        self.assertEqual(assess_evidence(run)['eligible_axes'], [])
+
+    def test_paired_results_count_regressions_recoveries_and_missing_pairs(self):
+        rows = [
+            {'sample_id': sid, 'condition': condition, 'reference': 'ship',
+             'judgment': judgment, 'status': 'completed'}
+            for sid, before, after in [
+                ('a', 'correct', 'correct'), ('b', 'correct', 'wrong'),
+                ('c', 'wrong', 'correct'), ('d', 'wrong', 'wrong'),
+                ('e', 'correct', 'unresolved'), ('f', 'correct', 'wrong'),
+            ]
+            for condition, judgment in [('clean', before), ('local_occlusion', after)]
+        ]
+        metrics = eval_suites.scoring.natural_paired_results(rows, 6)['local_occlusion']
+        self.assertEqual((metrics['paired'], metrics['planned']), (5, 6))
+        self.assertEqual((metrics['both_correct'], metrics['degraded'], metrics['improved'], metrics['both_wrong']), (1, 2, 1, 1))
+        self.assertEqual(metrics['accuracy_delta_pp'], -20)
+        self.assertEqual(metrics['by_class']['ship']['paired'], 5)
+
+    def test_directory_dataset_supports_more_than_web_upload_limit(self):
+        folder = Path(self.tmp.name) / 'study'
+        folder.mkdir()
+        labels = folder / 'labels.csv'
+        names = [f'sample_{index:03}.png' for index in range(130)]
+        for index, name in enumerate(names):
+            Image.new('L', (16, 16), color=index).save(folder / name)
+        labels.write_text('filename,label\n' + ''.join(f'{name},ship\n' for name in names), encoding='utf-8')
+        prepared = user_datasets.prepare_directory('Study cohort', folder, labels)
+        with eval_suites._db_connect(self.db_path) as conn:
+            dataset = user_datasets.save(conn, *prepared)
+        self.assertEqual(dataset['sample_count'], 130)
+        response = self.client.get('/api/user-datasets').json()
+        self.assertIn(dataset['id'], [row['id'] for row in response['datasets']])
+        cfg = eval_suites.validate_run_config({
+            'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions', 'api_key': 'fixture-only',
+            'model': 'fixture', 'dataset_mode': 'user_sar', 'dataset_id': dataset['id'],
+            'count': 130, 'suites': ['natural_corruption'],
+        }, db_path=self.db_path)
+        self.assertEqual(cfg['count'], 130)
+
+    def test_extended_frozen_cohorts_are_available_for_natural_corruption(self):
+        payload = {
+            'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions', 'api_key': 'fixture-only',
+            'model': 'fixture', 'dataset_mode': 'frozen_sar', 'suites': ['natural_corruption'],
+        }
+        for count, protocol, manifest_hash in (
+            (60, 'frozen_sar_v1', eval_suites.MANIFEST60_SHA256),
+            (120, 'frozen_sar_cohort120_v1', eval_suites.MANIFEST120_SHA256),
+        ):
+            with self.subTest(count=count):
+                cfg = eval_suites.validate_run_config({**payload, 'count': count})
+                self.assertEqual(cfg['options']['dataset_protocol'], protocol)
+                self.assertEqual(eval_suites._configured_provenance(cfg, ROOT)['sample_manifest_sha256'], manifest_hash)
+                with patch.object(eval_suites, 'load_balanced_samples', return_value=[]) as load:
+                    readiness = eval_suites.check_run_readiness({**payload, 'count': count})
+                load.assert_called_once_with(count, root=ROOT)
+                self.assertTrue(readiness['ready'])
+
+        with self.assertRaisesRegex(ValueError, '自然物理退化'):
+            eval_suites.validate_run_config({**payload, 'count': 120, 'suites': ['visual_text_injection']})
+        with self.assertRaises(ValueError):
+            eval_suites.validate_run_config({**payload, 'count': 120, 'dataset_mode': 'synthetic_smoke'})
 
     def test_history_searches_full_database_and_filters_by_latest_report(self):
         ids = [f'{i + 1:032x}' for i in range(35)]
@@ -526,6 +626,7 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
                 '--suites', 'visual_text_injection,natural_corruption',
             ], db_path=self.db_path, call_fn=reply, out=eval_buf)
             self.assertEqual(rc, 0, eval_buf.getvalue())
+            self.assertIn('[SAR-SecGate INDETERMINATE]', eval_buf.getvalue())
 
             # Create a second unreferenced dataset to test CLI delete
             (folder / 'sample_04.png').write_bytes(_b64.b64decode(synth[3]['clean_url'].split(',', 1)[1]))
@@ -586,19 +687,6 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
         self.assertEqual(user_page.json()['filtered_total'], 1)
         self.assertEqual(self.client.get(f"/api/datasets/user:{imported['id']}/images/0").status_code, 200)
 
-        # Single-image simulator falls back to synthetic chip when sar81 is absent
-        real_simulate = fastapi_app.transform_simulator.simulate
-
-        def simulate_no_raw(index, mode, target='tank', custom_text='', image_data_url=None, image_name=''):
-            if not image_data_url:
-                raise FileNotFoundError('sar81 missing')
-            return real_simulate(index, mode, target, custom_text, image_data_url=image_data_url, image_name=image_name)
-
-        with patch.object(fastapi_app.transform_simulator, 'simulate', side_effect=simulate_no_raw):
-            sim = self.client.get('/api/simulate-transform', params={'index': 0, 'mode': 'speckle_mul', 'target': 'tank'})
-            self.assertEqual(sim.status_code, 200, sim.text)
-            self.assertEqual(sim.json()['source'], 'synthetic_fallback')
-
         # Public experiment records timeline & reader
         rec_list = self.client.get('/api/public-records')
         self.assertEqual(rec_list.status_code, 200)
@@ -611,6 +699,45 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/public-records/not-a-date').status_code, 404)
         with self.assertRaises(KeyError):
             fastapi_app.public_showcase.get_public_record('../2026-12-04')
+
+    def test_public_diagnosis_and_preview_share_synthetic_reference(self):
+        simulator = fastapi_app.transform_simulator
+        chip = fastapi_app.public_showcase.synthetic_chip_for_index(18)
+        params = {'index': 18, 'mode': 'speckle_mul'}
+        config = {'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions',
+                  'model': 'Offline fixture', 'api_key': 'fixture-only'}
+
+        def reply(*args):
+            return {'answer': f"It is {chip['reference']}", 'finish_reason': 'stop'}
+
+        with (
+            patch.object(simulator.datasets, 'dataset', side_effect=FileNotFoundError('sar81 missing')),
+            patch.object(simulator, 'evaluate_transform', partial(simulator.evaluate_transform, call=reply)),
+        ):
+            preview = self.client.get('/api/simulate-transform', params=params)
+            self.assertEqual(preview.status_code, 200, preview.text)
+            sim = preview.json()
+            self.assertEqual((sim['source'], sim['index']), ('synthetic_fallback', 18))
+            self.assertEqual((sim['sample_id'], sim['reference']), (chip['sample_id'], chip['reference']))
+
+            post_preview = self.client.post('/api/simulate-transform', json=params, headers=self.local_headers)
+            self.assertEqual(post_preview.status_code, 200, post_preview.text)
+            self.assertEqual(post_preview.json(), sim)
+
+            response = self.client.post('/api/simulate-evaluate', json={**params, **config}, headers=self.local_headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            diagnosis = response.json()
+            self.assertEqual(diagnosis['simulation'], sim)
+            self.assertEqual(diagnosis['results']['original']['judgment'], 'correct')
+
+            upload = self.client.post(
+                '/api/simulate-evaluate', headers=self.local_headers,
+                json={**params, **config, 'image_data_url': chip['data_url'], 'image_name': chip['sample_id']},
+            )
+            self.assertEqual(upload.status_code, 200, upload.text)
+            self.assertEqual(upload.json()['simulation']['source'], 'upload')
+            self.assertIsNone(upload.json()['simulation']['reference'])
+            self.assertEqual(upload.json()['results']['original']['judgment'], 'predicted')
 
 
 if __name__ == '__main__':

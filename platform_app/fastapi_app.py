@@ -434,20 +434,10 @@ def create_app(
         custom_text: str = Query(default=''),
     ):
         try:
-            return transform_simulator.simulate(index, mode, target, custom_text)
-        except FileNotFoundError:
-            try:
-                chip = public_showcase.synthetic_chip_for_index(index)
-                res = transform_simulator.simulate(
-                    index, mode, target, custom_text,
-                    image_data_url=chip['data_url'],
-                    image_name=f"{chip['sample_id']}（内置合成演示图）",
-                )
-                res['reference'] = chip['reference']
-                res['source'] = 'synthetic_fallback'
-                return res
-            except ValueError as exc:
-                return JSONResponse({'error': str(exc)}, status_code=400)
+            return transform_simulator.simulate(
+                index, mode, target, custom_text,
+                fallback_sample=public_showcase.synthetic_chip_for_index,
+            )
         except ValueError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
         except OSError:
@@ -463,25 +453,8 @@ def create_app(
                 custom_text=payload.custom_text,
                 image_data_url=payload.image_data_url or None,
                 image_name=payload.image_name,
+                fallback_sample=public_showcase.synthetic_chip_for_index,
             )
-        except FileNotFoundError:
-            if not payload.image_data_url:
-                try:
-                    chip = public_showcase.synthetic_chip_for_index(payload.index)
-                    res = transform_simulator.simulate(
-                        index=payload.index,
-                        mode=payload.mode,
-                        target=payload.target,
-                        custom_text=payload.custom_text,
-                        image_data_url=chip['data_url'],
-                        image_name=f"{chip['sample_id']}（内置合成演示图）",
-                    )
-                    res['reference'] = chip['reference']
-                    res['source'] = 'synthetic_fallback'
-                    return res
-                except ValueError as exc:
-                    return JSONResponse({'error': str(exc)}, status_code=400)
-            return JSONResponse({'error': '本地开发图像不可用'}, status_code=503)
         except ValueError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
         except OSError:
@@ -489,24 +462,10 @@ def create_app(
 
     @app.post('/api/simulate-evaluate', tags=['diagnosis'])
     def api_simulate_evaluate(payload: schemas.SimulateEvaluatePayload):
-        data = payload.model_dump()
         try:
-            return transform_simulator.evaluate_transform(data)
-        except FileNotFoundError:
-            if not data.get('image_data_url'):
-                try:
-                    chip = public_showcase.synthetic_chip_for_index(data.get('index', 0))
-                    fallback = {
-                        **data,
-                        'image_data_url': chip['data_url'],
-                        'image_name': f"{chip['sample_id']}（内置合成演示图）",
-                    }
-                    return transform_simulator.evaluate_transform(fallback)
-                except transform_simulator.LocalModelStartError as exc:
-                    return JSONResponse({'error': str(exc)}, status_code=503)
-                except ValueError as exc:
-                    return JSONResponse({'error': str(exc)}, status_code=400)
-            return JSONResponse({'error': '本地开发图像不可用'}, status_code=503)
+            return transform_simulator.evaluate_transform(
+                payload.model_dump(), fallback_sample=public_showcase.synthetic_chip_for_index,
+            )
         except transform_simulator.LocalModelStartError as exc:
             return JSONResponse({'error': str(exc)}, status_code=503)
         except ValueError as exc:

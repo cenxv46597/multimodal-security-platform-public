@@ -48,7 +48,7 @@ class UserDatasetImage(StrictModel):
 class UserDatasetUpload(StrictModel):
     name: str = Field(min_length=1, max_length=80)
     labels_csv: str | None = Field(default=None, min_length=1, max_length=64 * 1024)
-    images: list[UserDatasetImage] = Field(min_length=1, max_length=user_datasets.MAX_IMAGES)
+    images: list[UserDatasetImage] = Field(min_length=1, max_length=user_datasets.MAX_WEB_IMAGES)
 
 
 class ReadinessResponse(BaseModel):

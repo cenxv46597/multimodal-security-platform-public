@@ -76,6 +76,8 @@ def main(db_path):
         socket.socket() as listener,
         patch.object(eval_suites, 'local_models_catalog', return_value=[fixture_model]),
         patch.object(eval_suites, 'call_vision_api', side_effect=reply),
+        patch.object(fastapi_app.latest_results, 'load', side_effect=FileNotFoundError('no local experiment records')),
+        patch.object(transform_simulator.datasets, 'dataset', side_effect=FileNotFoundError('no local development images')),
         patch.object(
             transform_simulator, 'evaluate_transform',
             partial(transform_simulator.evaluate_transform, local_session_factory=FixtureSession),

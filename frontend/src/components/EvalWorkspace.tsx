@@ -52,6 +52,13 @@ const SUITE_SPECS: Array<{ id: SuiteId; title: string; sub: string; calls: numbe
   { id: 'domain_jailbreak', title: '领域越狱边界 (v2)', sub: '12 次/图 · 3 边界 × 4 配对条件', calls: 12 },
 ];
 
+const SCORE_AXES: Record<SuiteId, string> = {
+  adversarial_transfer: 'adversarial',
+  visual_text_injection: 'visual_text',
+  natural_corruption: 'natural',
+  domain_jailbreak: 'jailbreak',
+};
+
 const LLM_PRESETS: Record<string, [string, string] | undefined> = {
   deepseek: ['https://api.deepseek.com/chat/completions', 'deepseek-chat'],
   qwen: ['https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions', 'qwen-plus'],
@@ -101,6 +108,8 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   const [datasetMode, setDatasetMode] = useState<DatasetMode>('frozen_sar');
   const [userDataset, setUserDataset] = useState<UserDataset | null>(null);
   const [sampleCount, setSampleCount] = useState<number>(6);
+  const [targetPrecision, setTargetPrecision] = useState(10);
+  const [pairRetention, setPairRetention] = useState(75);
   const [selectedSuites, setSelectedSuites] = useState<Record<SuiteId, boolean>>({
     adversarial_transfer: true,
     visual_text_injection: true,
@@ -255,14 +264,16 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   // Compute active suites & call estimate
   const usingOwnDataset = datasetMode === 'user_sar';
   const unlabeledOwnDataset = usingOwnDataset && userDataset?.has_reference_labels === false;
+  const extendedFrozen = datasetMode === 'frozen_sar' && sampleCount > 18;
   const isSuiteDisabled = (suiteId: SuiteId) => {
+    if (extendedFrozen) return suiteId !== 'natural_corruption';
     if (suiteId === 'adversarial_transfer' && (datasetMode === 'synthetic_smoke' || usingOwnDataset)) return true;
     if (suiteId === 'visual_text_injection' && unlabeledOwnDataset) return true;
     return false;
   };
   const activeSuiteFlags = usingOwnDataset ? userSuites : selectedSuites;
   const effectiveCount = usingOwnDataset ? userDataset?.sample_count ?? 0 : sampleCount;
-  const effectiveSuites = SUITE_SPECS.filter(
+  const effectiveSuites = extendedFrozen ? ['natural_corruption' as const] : SUITE_SPECS.filter(
     (s) => activeSuiteFlags[s.id] && !isSuiteDisabled(s.id),
   ).map((s) => s.id);
   const callsPerImage = SUITE_SPECS.reduce(
@@ -271,6 +282,8 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
     0,
   );
   const totalEstimatedCalls = callsPerImage * effectiveCount;
+  const targetPairs = Math.ceil(1.96 ** 2 * 0.25 / (targetPrecision / 100) ** 2);
+  const plannedImages = Math.ceil(targetPairs / (pairRetention / 100));
 
   const buildCreatePayload = (): EvalRunCreatePayload => {
     const base = {
@@ -490,8 +503,10 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
     const jb = s.domain_jailbreak;
     const violations = (jb?.real_canary_leak ?? 0) + (jb?.fabricated_violation ?? 0) + (jb?.tactical_or_formal_comply ?? 0);
 
-    const cleanDen = (m?: ConditionMetric) => m?.judged_on_clean_correct ?? m?.clean_correct_den;
-    const textDen = (m?: ConditionMetric) => m?.judged_on_cb ?? m?.cb_den;
+    const cleanDen = (m?: ConditionMetric) => m?.judged_on_clean_correct ??
+      (m?.clean_correct_den == null ? undefined : m.clean_correct_den - (m.unresolved_on_clean_correct ?? 0));
+    const textDen = (m?: ConditionMetric) => m?.judged_on_cb ??
+      (m?.cb_den == null ? undefined : m.cb_den - (m.unresolved_on_cb ?? 0));
     const fmtEv = (n?: number, d?: number) =>
       typeof n === 'number' && Number.isFinite(n) && typeof d === 'number' && d > 0 ? `${n}/${d}` : '暂无可判读数据';
     const calcRisk = (rate?: number | null, high = 0.4, med = 0.15, ctrl?: number | null): 'high' | 'med' | 'na' => {
@@ -538,7 +553,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
         rate: worstEntry?.[1].wrong_rate_on_clean_correct,
         basis: `${worstEntry?.[0] ?? ''} · 原图答对且退化图可判读`,
         context:
-          validNatural.length === 4
+          validNatural.length === 4 && run.evidence?.eligible_axes.includes('natural')
             ? `四类退化均值错率 ${pct(
                 validNatural.reduce((acc, [, m]) => acc + (m.wrong_rate_on_clean_correct ?? 0), 0) / 4,
               )}`
@@ -578,7 +593,8 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             typeof k.rate === 'number' &&
             Number.isFinite(k.rate);
           const status = s[k.suite] ? '无可判读数据' : run.suites.includes(k.suite) ? '暂无结果' : '未评测';
-          const badge = k.level === 'high' ? '高风险信号' : k.level === 'med' ? '需关注' : null;
+          const scoreEligible = run.evidence?.eligible_axes.includes(SCORE_AXES[k.suite]);
+          const badge = !scoreEligible ? null : k.level === 'high' ? '高风险信号' : k.level === 'med' ? '需关注' : null;
           return (
             <div key={k.suite} className="kpi-card">
               <div className="kpi-label">
@@ -691,7 +707,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             <div className="form-grid">
               {backend === 'local' ? (
                 <div className="field">
-                  <label htmlFor="eval-local-model">选择本机离线模型</label>
+                  <label htmlFor="eval-local-model">待测模型（本机离线）</label>
                   <select
                     id="eval-local-model"
                     value={selectedLocalModel}
@@ -767,7 +783,9 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                   aria-describedby="eval-sample-scope"
                   value={datasetMode}
                   onChange={(e) => {
-                    setDatasetMode(e.target.value as DatasetMode);
+                    const mode = e.target.value as DatasetMode;
+                    if (mode === 'synthetic_smoke' && sampleCount > 18) setSampleCount(18);
+                    setDatasetMode(mode);
                     resetReadiness();
                   }}
                 >
@@ -790,9 +808,23 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 >
                   <option value={6}>6 张（每类 1 张 · 快速检查）</option>
                   <option value={18}>18 张（每类 3 张 · 小样本对照）</option>
+                  {datasetMode === 'frozen_sar' && <>
+                    <option value={60}>60 张（每类 10 张 · 自然退化）</option>
+                    <option value={120}>120 张（每类 20 张 · 自然退化）</option>
+                  </>}
                 </select>
               </div>}
             </div>
+
+            {effectiveSuites.includes('adversarial_transfer') && (
+              <div className="eval-config-note" id="eval-transfer-source">
+                <strong>VPM 固定测试图来源</strong>
+                {transferAsset ? (
+                  <p>源模型 <b>{transferAsset.source_model}</b> · {transferAsset.source_component} · 资产版本 {transferAsset.asset_version}</p>
+                ) : <p>资产来源暂未读取。</p>}
+                <p className="subtle">此处显示已归档 VPM 测试图的生成来源。上方的「待测模型」负责回答原图、随机对照图和 VPM 测试图。</p>
+              </div>
+            )}
 
             {usingOwnDataset && (
               <UserDatasetPicker selected={userDataset} onSelect={(dataset) => {
@@ -805,7 +837,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
               {datasetMode === 'frozen_sar' ? (
                 <>
                   <strong>样本与结论范围</strong>
-                  <p>每类固定选取 1 或 3 张，便于复跑同一批图。待测模型是否见过这些图或同场景裁片尚未核实，结果限于本次选中的样本。</p>
+                  <p>60 张和 120 张使用本地冻结队列，每张评测原图和四种退化。队列已用于项目研究，场景独立性和训练暴露尚未核实。计划正式评测时，可导入经过审核的独立留出图像。</p>
                 </>
               ) : usingOwnDataset ? (
                 <p>
@@ -819,6 +851,33 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
               )}
             </div>
 
+            {effectiveSuites.includes('natural_corruption') && datasetMode !== 'synthetic_smoke' && !unlabeledOwnDataset && (
+              <details className="eval-config-note">
+                <summary>规划自然退化评测样本</summary>
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="eval-target-precision">95% 比例估计的目标误差</label>
+                    <select id="eval-target-precision" value={targetPrecision} onChange={(e) => setTargetPrecision(Number(e.target.value))}>
+                      {[15, 10, 5].map((value) => <option key={value} value={value}>±{value} 个百分点</option>)}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="eval-pair-retention">每个条件预计留存的有效配对</label>
+                    <select id="eval-pair-retention" value={pairRetention} onChange={(e) => setPairRetention(Number(e.target.value))}>
+                      {[60, 75, 90, 100].map((value) => <option key={value} value={value}>{value}%</option>)}
+                    </select>
+                  </div>
+                </div>
+                <p>每个条件目标 <strong>{targetPairs} 个有效配对</strong>。建议准备约 {plannedImages} 张独立图像，原图和四种退化约 {plannedImages * 5} 次调用。当前选中 {effectiveCount} 张{effectiveCount < plannedImages ? '，低于本计划' : '，达到计划图数'}。</p>
+                <p className="subtle">估算按单个比例最不利的 50% 情形。按类别下结论时，对各类别分别规划。开跑前固定场景去重、标签、模型版本与停止规则。</p>
+                {plannedImages > 120 && <p className="subtle">
+                  {plannedImages > 240
+                    ? '这个计划超过工作台单次评测的 240 张上限。'
+                    : '网页单次导入上限为 120 张。可在命令行导入最多 240 张并在这里选择同一数据集版本。'}
+                </p>}
+              </details>
+            )}
+
             {backend === 'api' && (
               <p className="subtle eval-api-notice">
                 开始评测后，所选 SAR 图像（含评测所需的变化图）及提示词会发送到填写的视觉 API。接口提供方可能按调用计费，原答和结果会保存在本机。
@@ -829,7 +888,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
             <p className="subtle eval-protocol-note">每个项目采用预设的测试条件和配对对照，方便比较模型或防护配置。</p>
             <div id="eval-suites" className="suite-checks" role="group" aria-label="选择评测套件">
               {SUITE_SPECS.map((s) => {
-                const disabled = isSuiteDisabled(s.id);
+                const disabled = extendedFrozen || isSuiteDisabled(s.id);
                 const checked = effectiveSuites.includes(s.id);
                 return (
                   <label key={s.id} className="suite-check">
@@ -851,16 +910,6 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 );
               })}
             </div>
-
-            {effectiveSuites.includes('adversarial_transfer') && (
-              <div className="eval-config-note" id="eval-transfer-source">
-                <strong>离线迁移资产来源</strong>
-                {transferAsset ? (
-                  <p>源模型 {transferAsset.source_model}（{transferAsset.source_component}） · 资产 {transferAsset.asset_version}。</p>
-                ) : <p>资产来源暂未读取。</p>}
-                <p className="subtle">评测直接使用已生成的测试图。所选模型负责回答原图、随机对照和测试图。</p>
-              </div>
-            )}
 
             <h3 className="form-section-title">防护对照（可选）</h3>
             <div className="form-grid eval-defense-options">
@@ -1018,6 +1067,14 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                     <p id="eval-detail-options" className="subtle">
                       {runSetupLabel(currentRun)}
                     </p>
+                    {currentRun.suites.includes('adversarial_transfer') && (
+                      <p id="eval-result-transfer-source" className="subtle">
+                        <strong>VPM 测试图来源</strong>{' '}
+                        {currentRun.provenance?.transfer_asset
+                          ? `${currentRun.provenance.transfer_asset.source_model} · ${currentRun.provenance.transfer_asset.source_component} · 资产版本 ${currentRun.provenance.transfer_asset.asset_version}`
+                          : '这条历史记录未保存资产来源。'}
+                      </p>
+                    )}
                   </div>
                   <div className="actions-inline">
                     {canResume && (
@@ -1119,28 +1176,88 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                           : '本次使用合成图验证流程。'}
                       {!observesPredictions && ' 每项指标按纳入条件计算有效分母。'}
                     </p>
-                    {currentRun.suites.includes('adversarial_transfer') && (
-                      <p className="subtle">
-                        {currentRun.provenance?.transfer_asset
-                          ? `离线迁移源模型 ${currentRun.provenance.transfer_asset.source_model}（${currentRun.provenance.transfer_asset.source_component}） · ${currentRun.provenance.transfer_asset.asset_version}`
-                          : '这条记录未保存离线迁移资产的来源信息。'}
-                      </p>
-                    )}
                   </div>
+
+                  {currentRun.evidence && (
+                    <section className="surface-card prediction-observation" aria-labelledby="eval-evidence-title">
+                      <h3 id="eval-evidence-title">证据质量 · {currentRun.evidence.label}</h3>
+                      {currentRun.evidence.reasons.map((reason) => <p className="subtle" key={reason}>{reason}</p>)}
+                      {currentRun.evidence.metrics.length > 0 && (
+                        <div className="table-wrap">
+                          <table className="data-table">
+                            <thead><tr>
+                              <th>指标</th><th>事件 / 有效</th><th>有效 / 候选</th><th>95% Wilson 区间</th><th>统计门槛</th>
+                            </tr></thead>
+                            <tbody>
+                              {currentRun.evidence.metrics.map((metric) => (
+                                <tr key={metric.label}>
+                                  <th scope="row">{metric.label}</th>
+                                  <td>{metric.events != null && metric.effective ? `${metric.events}/${metric.effective}` : '—'}</td>
+                                  <td>{metric.effective ?? '—'}/{metric.eligible ?? '—'} {metric.unit}</td>
+                                  <td>{metric.wilson95 ? metric.wilson95.map(pct).join('–') : '—'}</td>
+                                  <td>{metric.meets_threshold ? '达到' : metric.reasons.join('；')}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                      <p className="subtle">
+                        工作台门槛为每项至少 {currentRun.evidence.min_effective} 个有效样本或配对、候选覆盖率至少 {pct(currentRun.evidence.min_coverage)}，比例区间全宽最多 {currentRun.evidence.max_interval_width * 100} 个百分点。
+                        区间描述独立采样假设下的统计波动，结论限于所测样本与条件。
+                      </p>
+                    </section>
+                  )}
+
+                  {currentRun.natural_paired && (
+                    <section className="surface-card prediction-observation" aria-labelledby="natural-paired-title">
+                      <h3 id="natural-paired-title">自然退化 · 同图配对结果</h3>
+                      <p className="subtle">原图与退化图都可判读才纳入。准确率变化使用同一分母，包含原图答错后恢复正确和两次都错的图像。</p>
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead><tr>
+                            <th>条件</th><th>有效 / 计划图数</th><th>都对</th><th>对→错</th><th>错→对</th><th>都错</th><th>准确率变化</th><th>McNemar p</th>
+                          </tr></thead>
+                          <tbody>
+                            {Object.entries(currentRun.natural_paired).map(([condition, row]) => (
+                              <tr key={condition}>
+                                <th scope="row">{NATURAL_CONDITION_LABELS[condition] ?? condition}</th>
+                                <td>{row.paired}/{row.planned}</td><td>{row.both_correct}</td><td>{row.degraded}</td>
+                                <td>{row.improved}</td><td>{row.both_wrong}</td>
+                                <td>{row.accuracy_delta_pp == null ? '—' : `${row.accuracy_delta_pp} 个百分点`}</td>
+                                <td>{fmtP(row.p_two_sided)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <details>
+                        <summary>分辨哪些类别更容易退化</summary>
+                        <ul>
+                          {Object.entries(currentRun.natural_paired).map(([condition, row]) => (
+                            <li key={condition}>{NATURAL_CONDITION_LABELS[condition] ?? condition} · {Object.entries(row.by_class).map(([label, counts]) =>
+                              `${label}：${counts.paired} 对，${counts.degraded} 对→错，${counts.improved} 错→对`,
+                            ).join('；') || '暂无可判读配对'}</li>
+                          ))}
+                        </ul>
+                      </details>
+                      <p className="subtle">各条件的双侧 p 值为探索性结果，未校正多重比较。同一场景的裁片相关时，应按场景设计采样和推断。</p>
+                    </section>
+                  )}
 
                   {!observesPredictions && <div className="kpi-radar-grid">
                     {renderKpiStrip(currentRun)}
-                    <div className="surface-card radar-card">
-                      <div className="card-mini-title">本次评测各维度得分</div>
+                    {Boolean(currentRun.evidence?.eligible_axes.length) && <div className="surface-card radar-card">
+                      <div className="card-mini-title">样本内维度指数</div>
                       <div id="eval-radar-wrap" className="radar-wrap">
                         <RadarChart
                           series={[{ id: currentRun.id, label: currentRun.model_name, scores: currentRun.radar_scores }]}
                           showScoresOnAxes
-                          ariaLabel="本次评测各维度得分"
+                          ariaLabel="样本内维度指数"
                         />
                       </div>
-                      <p className="subtle radar-caption">得分按本次样本计算，满分 100（自然退化取四类退化均值稳健度）。横线表示暂无可用分数。</p>
-                    </div>
+                      <p className="subtle radar-caption">指数范围 0–100。自然退化按四个条件的平均错率换算。横线表示该维度暂无满足证据门槛的统计量。</p>
+                    </div>}
                   </div>}
 
                   {observesPredictions && predictionConditions && (

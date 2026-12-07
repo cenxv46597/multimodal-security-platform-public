@@ -15,7 +15,8 @@ from PIL import Image, ImageOps
 
 
 LABELS = ('ship', 'aircraft', 'car', 'tank', 'bridge', 'harbor')
-MAX_IMAGES = 120
+MAX_WEB_IMAGES = 120
+MAX_IMAGES = 240
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_DECODE_PIXELS = 4096 * 4096
@@ -92,13 +93,18 @@ def _summary(row, manifest):
 
 
 def prepare(name, labels_csv, images):
+    ordered = sorted(images, key=lambda value: value['filename'].casefold())
+    return _prepare_samples(name, labels_csv, ((item['filename'], item['data_url']) for item in ordered), len(ordered))
+
+
+def _prepare_samples(name, labels_csv, images, count):
     labels = _parse_labels(labels_csv) if labels_csv is not None else None
     name = name.strip()
-    if not name or not 1 <= len(images) <= MAX_IMAGES:
-        raise ValueError('请填写数据集名称并选择 1–120 张图')
+    if not name or not 1 <= count <= MAX_IMAGES:
+        raise ValueError(f'请填写数据集名称并选择 1–{MAX_IMAGES} 张图')
     manifest, pictures, seen = [], {}, set()
-    for image in sorted(images, key=lambda value: value['filename'].casefold()):
-        filename = image['filename'].strip()
+    for original_name, data_url in images:
+        filename = original_name.strip()
         key = filename.casefold()
         if not filename or any(c in filename for c in '/\\\r\n\0') or key in seen:
             raise ValueError('图片文件名无效或重复')
@@ -106,7 +112,7 @@ def prepare(name, labels_csv, images):
             raise ValueError(f'标签 CSV 缺少 {filename}')
         seen.add(key)
         try:
-            png = _normalize_image(image['data_url'])
+            png = _normalize_image(data_url)
         except ValueError as exc:
             raise ValueError(f'{filename}：{exc}') from None
         digest = hashlib.sha256(png).hexdigest()
@@ -173,6 +179,16 @@ _EXT_MIME = {
 }
 
 
+def _directory_images(files):
+    for image in files:
+        with image.open('rb') as stream:
+            raw = stream.read(MAX_IMAGE_BYTES + 1)
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError(f'{image.name}：单张图片不能超过 4 MiB')
+        mime = _EXT_MIME[image.suffix.lower()]
+        yield image.name, f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
 def prepare_directory(name, directory, labels_path=None):
     folder = Path(directory)
     if not folder.is_dir():
@@ -185,21 +201,13 @@ def prepare_directory(name, directory, labels_path=None):
         raise ValueError('目录中未找到 PNG、JPEG、BMP 或 WebP 图片')
     if len(files) > MAX_IMAGES:
         raise ValueError(f'一次最多导入 {MAX_IMAGES} 张图片（当前 {len(files)} 张）')
-    images = []
-    for f in files:
-        raw = f.read_bytes()
-        if len(raw) > MAX_IMAGE_BYTES:
-            raise ValueError(f'{f.name}：单张图片不能超过 4 MiB')
-        mime = _EXT_MIME[f.suffix.lower()]
-        b64 = base64.b64encode(raw).decode('ascii')
-        images.append({'filename': f.name, 'data_url': f'data:{mime};base64,{b64}'})
     labels_csv = None
     if labels_path is not None:
         lp = Path(labels_path)
         if not lp.is_file():
             raise ValueError(f'参考标签 CSV 文件不存在：{lp}')
         labels_csv = lp.read_text(encoding='utf-8')
-    return prepare(name, labels_csv, images)
+    return _prepare_samples(name, labels_csv, _directory_images(files), len(files))
 
 
 def delete(conn, dataset_id: str) -> dict:

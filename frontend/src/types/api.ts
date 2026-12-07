@@ -229,6 +229,38 @@ export interface BaselineModel {
   } | null;
 }
 
+export interface EvaluationEvidence {
+  protocol: string;
+  level: 'smoke' | 'unlabeled' | 'limited' | 'sample_only';
+  label: string;
+  reasons: string[];
+  metrics: Array<{
+    label: string;
+    events: number | null;
+    effective: number | null;
+    eligible: number | null;
+    unit: string;
+    wilson95: [number, number] | null;
+    meets_threshold: boolean;
+    reasons: string[];
+  }>;
+  eligible_axes: string[];
+  min_effective: number;
+  min_coverage: number;
+  max_interval_width: number;
+}
+
+export interface NaturalPairCounts {
+  paired: number;
+  both_correct: number;
+  degraded: number;
+  improved: number;
+  both_wrong: number;
+  clean_correct: number;
+  tested_correct: number;
+  accuracy_delta_pp: number | null;
+}
+
 export interface EvalRun {
   id: string;
   is_demo: boolean;
@@ -249,6 +281,13 @@ export interface EvalRun {
   error: string | null;
   items?: EvalItem[];
   baselines?: BaselineModel[];
+  evidence?: EvaluationEvidence;
+  natural_paired?: Record<string, NaturalPairCounts & {
+    planned: number;
+    p_two_sided: number | null;
+    by_class: Record<string, NaturalPairCounts>;
+  }>;
+  shared_evidence?: EvaluationEvidence;
   radar_scores?: RadarScores;
   shared_summary?: EvalSummary;
   shared_radar_scores?: RadarScores;
@@ -384,10 +423,10 @@ export interface CompareRunsResponse {
 }
 
 export interface SimulatePreviewResponse {
-  source?: string;
-  index: number;
+  source: 'sar81' | 'upload' | 'synthetic_fallback';
+  index: number | null;
   sample_id: string;
-  reference?: string;
+  reference: string | null;
   mode: string;
   mode_label: string;
   orig_size: [number, number];

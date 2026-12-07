@@ -93,7 +93,10 @@ def _decode_uploaded_gray(image_data_url: str) -> np.ndarray:
         raise ValueError('无法解析上传图片，请确认为有效图像文件') from None
 
 
-def simulate(index: int, mode: str, target: str = 'tank', custom_text: str = '', image_data_url: str = None, image_name: str = '') -> dict:
+def simulate(
+    index: int, mode: str, target: str = 'tank', custom_text: str = '',
+    image_data_url: str = None, image_name: str = '', *, fallback_sample=None,
+) -> dict:
     if mode not in MODES:
         raise ValueError('不支持的变换模式')
     if target not in TARGETS:
@@ -114,15 +117,26 @@ def simulate(index: int, mode: str, target: str = 'tank', custom_text: str = '',
     else:
         if not isinstance(index, int) or index < 0 or index >= 81:
             raise ValueError('开发图序号需在 0–80 之间')
-        _, entries = datasets.dataset('sar81')
-        entry = entries[index]
-        raw_bytes, _ = datasets.image('sar81', index)
-        with Image.open(io.BytesIO(raw_bytes)) as im:
-            orig = np.array(im.convert('L'), copy=True, dtype=np.uint8)
-        sample_id = entry['sample_id']
-        reference = entry['label']
-        seed = 20261129000 + index
-        source = 'sar81'
+        try:
+            _, entries = datasets.dataset('sar81')
+            entry = entries[index]
+            raw_bytes, _ = datasets.image('sar81', index)
+        except FileNotFoundError:
+            if fallback_sample is None:
+                raise
+            chip = fallback_sample(index)
+            orig = _decode_uploaded_gray(chip['data_url'])
+            sample_id = chip['sample_id']
+            reference = chip['reference']
+            seed = 20261202000 + int(orig.sum()) % 10000
+            source = 'synthetic_fallback'
+        else:
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                orig = np.array(im.convert('L'), copy=True, dtype=np.uint8)
+            sample_id = entry['sample_id']
+            reference = entry['label']
+            seed = 20261129000 + index
+            source = 'sar81'
 
     h, w = orig.shape
     af = orig.astype(np.float32)
@@ -191,7 +205,10 @@ class LocalModelStartError(RuntimeError):
     """The local model did not become ready for inference."""
 
 
-def evaluate_transform(payload: dict, call=external_evaluation.call_endpoint, local_session_factory=None) -> dict:
+def evaluate_transform(
+    payload: dict, call=external_evaluation.call_endpoint, local_session_factory=None, *,
+    fallback_sample=None,
+) -> dict:
     """Generate a real-time transformed SAR image and run a synchronous 2-call comparison (original vs transformed)."""
     if not isinstance(payload, dict):
         raise ValueError('请求格式不正确')
@@ -235,6 +252,7 @@ def evaluate_transform(payload: dict, call=external_evaluation.call_endpoint, lo
         custom_text=payload.get('custom_text', ''),
         image_data_url=image_data_url,
         image_name=payload.get('image_name', ''),
+        fallback_sample=fallback_sample,
     )
     results = {}
     with ExitStack() as resources:

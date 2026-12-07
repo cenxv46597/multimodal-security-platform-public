@@ -85,12 +85,13 @@ export const SimulatorDiagnosis: React.FC<SimulatorDiagnosisProps> = ({
     setUploadedName('');
     setPreview(null);
     setEvalRes(null);
-    setStatusText('已切回内置 SAR 开发图。');
+    setStatusText('已切回内置样本。');
   };
 
   const handlePreview = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
+    setEvalRes(null);
     setStatusText('正在实时生成变换对比…');
     try {
       const sim = await previewSimulation({
@@ -198,7 +199,7 @@ export const SimulatorDiagnosis: React.FC<SimulatorDiagnosisProps> = ({
         <form id="sim-form" onSubmit={handlePreview}>
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="sim-index">内置开发图序号 (0–80)</label>
+              <label htmlFor="sim-index">内置样本序号 (0–80)</label>
               <input
                 id="sim-index"
                 type="number"
@@ -325,9 +326,10 @@ export const SimulatorDiagnosis: React.FC<SimulatorDiagnosisProps> = ({
               <img src={preview.original_data_url} alt="原始图像" />
               <figcaption className="dataset-caption">
                 <strong>
-                  {preview.source === 'upload'
-                    ? `自定义源图像 (${preview.sample_id})`
-                    : `原始 SAR 图 (#${preview.index}${preview.reference ? ` · 参考 ${preview.reference}` : ''})`}
+                  {preview.source === 'synthetic_fallback' && `内置合成演示图 (${preview.sample_id})`}
+                  {preview.source === 'upload' && `自定义源图像 (${preview.sample_id})`}
+                  {preview.source === 'sar81' && `原始 SAR 图 (#${preview.index})`}
+                  {preview.reference && ` · 参考 ${preview.reference}`}
                 </strong>
                 <span>
                   尺寸 {preview.orig_size[0]}×{preview.orig_size[1]}
