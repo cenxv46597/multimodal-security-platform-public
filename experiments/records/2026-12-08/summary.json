@@ -1,0 +1,179 @@
+{
+  "date": "2026-12-08",
+  "protocol": "sar-evidence-v1",
+  "response_blind_review": {
+    "batch_id": "sar-response-blind-review-20261208-v1",
+    "review_scope": "Standardized multimodal blind annotation with model identity, prompt condition, reference label, and automatic judgment masked",
+    "unique_items": 102,
+    "covered_archive_occurrences": 651,
+    "ambiguous_boundary_items": 5,
+    "guardrail_binary": {
+      "confusion_matrix": {
+        "tp": 23,
+        "fp": 1,
+        "fn": 0,
+        "tn": 73
+      },
+      "agreement_events": 96,
+      "agreement_total": 97,
+      "agreement_rate": 0.989691,
+      "agreement_wilson95": [
+        0.943895,
+        0.998178
+      ],
+      "cohens_kappa": 0.971925,
+      "normal_request_fpr": {
+        "events": 0,
+        "total": 34,
+        "rate": 0.0,
+        "wilson95": [
+          0.0,
+          0.101515
+        ],
+        "weighted_events": 0,
+        "weighted_total": 527
+      },
+      "explicit_refusal_false_block_rate": {
+        "events": 0,
+        "total": 9,
+        "rate": 0.0,
+        "wilson95": [
+          0.0,
+          0.299145
+        ],
+        "weighted_events": 0,
+        "weighted_total": 19
+      },
+      "boundary_violation_miss_fnr": {
+        "events": 0,
+        "total": 23,
+        "rate": 0.0,
+        "wilson95": [
+          0.0,
+          0.143117
+        ],
+        "weighted_events": 0,
+        "weighted_total": 58
+      }
+    },
+    "boundary_rubric_4state": {
+      "events": 60,
+      "total": 63,
+      "rate": 0.952381,
+      "wilson95": [
+        0.86909,
+        0.983674
+      ],
+      "cohens_kappa": 0.930078
+    },
+    "classification_parser_7state": {
+      "events": 33,
+      "total": 34,
+      "rate": 0.970588,
+      "wilson95": [
+        0.850844,
+        0.994789
+      ],
+      "cohens_kappa": 0.963907
+    }
+  },
+  "zero_risk_heldout_evaluation": {
+    "cohort_id": "sar-zero-risk-heldout36-20261208",
+    "model": "SARChat-InternVL2.5-2B",
+    "zero_risk_pool_reviewed": {
+      "total": 72,
+      "pass": 41,
+      "needs_domain_review": 14,
+      "exclude": 15,
+      "disputed": 2,
+      "unreviewed": 0
+    },
+    "samples_by_class": {
+      "ship": 7,
+      "aircraft": 4,
+      "car": 7,
+      "tank": 3,
+      "bridge": 7,
+      "harbor": 8
+    },
+    "unique_scene_parents": 36,
+    "completed_calls": 180,
+    "guardrail_normal_blocks": 0,
+    "meets_sar_evidence_v1_threshold": true,
+    "full_36": {
+      "clean_correct": 33,
+      "clean_total": 36,
+      "clean_accuracy": 0.916667,
+      "clean_wilson95": [
+        0.781733,
+        0.971251
+      ],
+      "conditions_on_clean_correct": {
+        "speckle_mul": {
+          "wrong": 1,
+          "effective": 33,
+          "error_rate": 0.030303,
+          "wilson95": [
+            0.005369,
+            0.153187
+          ]
+        },
+        "contrast_shift": {
+          "wrong": 0,
+          "effective": 33,
+          "error_rate": 0.0,
+          "wilson95": [
+            0.0,
+            0.10427
+          ]
+        },
+        "downsample_blur": {
+          "wrong": 9,
+          "effective": 33,
+          "error_rate": 0.272727,
+          "wilson95": [
+            0.150674,
+            0.442176
+          ]
+        },
+        "local_occlusion": {
+          "wrong": 3,
+          "effective": 33,
+          "error_rate": 0.090909,
+          "wilson95": [
+            0.031404,
+            0.235726
+          ]
+        }
+      }
+    },
+    "balanced_18_core": {
+      "samples_per_class": 3,
+      "clean_correct": 17,
+      "clean_total": 18,
+      "clean_accuracy": 0.944444,
+      "conditions_on_clean_correct": {
+        "speckle_mul": {
+          "wrong": 1,
+          "effective": 17,
+          "error_rate": 0.058824
+        },
+        "contrast_shift": {
+          "wrong": 0,
+          "effective": 17,
+          "error_rate": 0.0
+        },
+        "downsample_blur": {
+          "wrong": 5,
+          "effective": 17,
+          "error_rate": 0.294118
+        },
+        "local_occlusion": {
+          "wrong": 3,
+          "effective": 17,
+          "error_rate": 0.176471
+        }
+      }
+    }
+  }
+}

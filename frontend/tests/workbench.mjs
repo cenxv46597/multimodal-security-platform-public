@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,6 +90,22 @@ try {
   await page.getByRole('heading', { name: '自然退化 · 同图配对结果' }).waitFor();
   await page.getByRole('columnheader', { name: '错→对', exact: true }).waitFor();
   console.log('Passed history search, detail navigation, and SSE polling recovery');
+
+  await page.getByRole('button', { name: '逐条原答核查' }).click();
+  await page.locator('#eval-filter-judgment').selectOption('failed');
+  await page.getByText('当前筛选条件下暂无原答记录。').waitFor();
+  const downloading = page.waitForEvent('download');
+  await page.getByRole('link', { name: '导出完整 JSON' }).click();
+  const download = await downloading;
+  const exportPath = join(scratch, 'audit-report.json');
+  await download.saveAs(exportPath);
+  const exported = JSON.parse(await readFile(exportPath, 'utf8'));
+  assert.equal(exported.id, runId);
+  assert.equal(exported.completed_calls, 30);
+  assert.equal(exported.items.length, 30);
+  assert.equal(exported.evidence.protocol, 'sar-evidence-v1');
+  assert.ok(exported.items[0].meta.image_evidence.input_sha256);
+  console.log('Passed full audit export with a filtered detail view');
 
   await page.getByRole('button', { name: /多模型对比/ }).click();
   await page.locator('#compare-coverage').waitFor();
@@ -234,7 +250,7 @@ try {
   console.log('Passed out-of-the-box synthetic & user dataset browser');
 
   await page.getByRole('button', { name: /实验归档/ }).click();
-  await page.locator('#archive-reader').getByText('2026-12-04 · 固定配对的防护评测').waitFor();
+  await page.locator('#archive-reader').getByText('2026-12-08 · 三边界原答盲标与零风险留出集实测').waitFor();
   await page.locator('.archive-item[data-record-id="2026-11-28"]').click();
   await page.locator('#archive-reader').getByText(/自然图像退化|横幅/).first().waitFor();
 

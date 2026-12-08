@@ -1106,20 +1106,14 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                     >
                       导出 Markdown
                     </button>
-                    <button
+                    <a
                       id="eval-export-json"
-                      type="button"
                       className="btn-ghost btn-sm"
-                      onClick={() =>
-                        triggerDownload(
-                          `sar-security-eval-${currentRun.model_name}-${currentRun.id.slice(0, 8)}.json`,
-                          JSON.stringify(currentRun, null, 2),
-                          'application/json;charset=utf-8',
-                        )
-                      }
+                      href={`/api/eval-runs/${encodeURIComponent(currentRun.id)}/audit-report.json`}
+                      download
                     >
-                      导出 JSON
-                    </button>
+                      导出完整 JSON
+                    </a>
                     {!isCurrentActive && (
                       <button
                         id="eval-delete-run"

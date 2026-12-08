@@ -692,7 +692,8 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
         self.assertEqual(rec_list.status_code, 200)
         records = rec_list.json()['records']
         self.assertGreaterEqual(len(records), 10)
-        self.assertEqual(records[0]['id'], '2026-12-04')
+        self.assertEqual(records[0]['id'], '2026-12-08')
+        self.assertIn('2026-12-04', [r['id'] for r in records])
         rec_detail = self.client.get('/api/public-records/2026-12-04')
         self.assertEqual(rec_detail.status_code, 200)
         self.assertIn('summary.json', rec_detail.json()['attachments'])

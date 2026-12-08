@@ -1882,6 +1882,8 @@ def get_run(run_id: str, suite_filter: str = None, judgment_filter: str = None, 
     if not re.fullmatch(r'[0-9a-f]{32}', run_id or ''):
         return None
     with _db_connect(db_path) as conn:
+        if not conn.in_transaction:
+            conn.execute('BEGIN')
         row = conn.execute('SELECT * FROM eval_runs WHERE id=?', (run_id,)).fetchone()
         if not row:
             return None

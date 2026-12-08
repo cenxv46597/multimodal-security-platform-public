@@ -324,6 +324,15 @@ def create_app(
         except KeyError:
             return JSONResponse({'error': '评测记录不存在'}, status_code=404)
 
+    @app.get('/api/eval-runs/{run_id}/audit-report.json', tags=['evaluation'])
+    def api_export_audit_json(run_id: str):
+        run = eval_suites.get_run(run_id, db_path=_effective_db())
+        if run is None:
+            return JSONResponse({'error': '评测记录不存在'}, status_code=404)
+        return JSONResponse(run, headers={
+            'Content-Disposition': f'attachment; filename="sar-security-eval-{run["id"]}.json"',
+        })
+
     @app.get('/api/eval-runs/{run_id}', tags=['evaluation'])
     def api_get_run(
         run_id: str,
