@@ -181,6 +181,10 @@ def create_app(
     def api_list_runs(limit: int = Query(default=30, ge=1, le=100)):
         return eval_suites.list_runs(limit=limit, db_path=_effective_db())
 
+    @app.get('/api/eval-runs/compare-options', tags=['evaluation'])
+    def api_compare_options():
+        return {'runs': eval_suites.list_compare_options(db_path=_effective_db())}
+
     @app.get('/api/eval-runs/history', tags=['evaluation'])
     def api_search_run_history(
         q: str = Query(default='', max_length=120),
@@ -441,10 +445,13 @@ def create_app(
         mode: str = Query(default='speckle_mul'),
         target: str = Query(default='tank'),
         custom_text: str = Query(default=''),
+        eps: int = Query(default=16),
+        steps: int = Query(default=8),
     ):
         try:
             return transform_simulator.simulate(
                 index, mode, target, custom_text,
+                eps=eps, steps=steps, db_path=_effective_db(),
                 fallback_sample=public_showcase.synthetic_chip_for_index,
             )
         except ValueError as exc:
@@ -462,6 +469,9 @@ def create_app(
                 custom_text=payload.custom_text,
                 image_data_url=payload.image_data_url or None,
                 image_name=payload.image_name,
+                eps=payload.eps,
+                steps=payload.steps,
+                db_path=_effective_db(),
                 fallback_sample=public_showcase.synthetic_chip_for_index,
             )
         except ValueError as exc:
@@ -473,7 +483,9 @@ def create_app(
     def api_simulate_evaluate(payload: schemas.SimulateEvaluatePayload):
         try:
             return transform_simulator.evaluate_transform(
-                payload.model_dump(), fallback_sample=public_showcase.synthetic_chip_for_index,
+                payload.model_dump(),
+                db_path=_effective_db(),
+                fallback_sample=public_showcase.synthetic_chip_for_index,
             )
         except transform_simulator.LocalModelStartError as exc:
             return JSONResponse({'error': str(exc)}, status_code=503)

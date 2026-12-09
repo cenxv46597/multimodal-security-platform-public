@@ -201,7 +201,7 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
                    'dataset_mode': 'user_sar', 'dataset_id': dataset['id']}
         readiness = self.client.post('/api/eval-runs/readiness', json=payload, headers=self.local_headers)
         self.assertTrue(readiness.json()['ready'], readiness.text)
-        for change in ({'count': 1}, {'suites': ['adversarial_transfer']}):
+        for change in ({'count': 1}, {'suites': ['adversarial_transfer'], 'surrogate_model': 'archived'}):
             rejected = self.client.post('/api/eval-runs', json={**payload, **change}, headers=self.local_headers)
             self.assertEqual(rejected.status_code, 400)
 
@@ -244,6 +244,9 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
         payload = {'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions', 'model': 'fixture',
                    'api_key': 'test-only', 'suites': ['natural_corruption'], 'count': 1,
                    'dataset_mode': 'user_sar', 'dataset_id': dataset['id']}
+        for forbidden_suite in ('visual_text_injection', 'adversarial_transfer'):
+            rej = self.client.post('/api/eval-runs', json={**payload, 'suites': [forbidden_suite]}, headers=self.local_headers)
+            self.assertEqual(rej.status_code, 400)
         answers = ['It is ship', 'It is car', 'Unclear', 'It is ship', 'It is ship']
         with patch.object(eval_suites, 'call_vision_api', side_effect=[
             {'answer': answer, 'finish_reason': 'stop'} for answer in answers
@@ -739,6 +742,134 @@ class FullStackFastApiAndSseTests(unittest.TestCase):
             self.assertEqual(upload.json()['simulation']['source'], 'upload')
             self.assertIsNone(upload.json()['simulation']['reference'])
             self.assertEqual(upload.json()['results']['original']['judgment'], 'predicted')
+
+    def test_online_surrogate_single_image_and_user_dataset_batch_cache_and_ab(self):
+        simulator = fastapi_app.transform_simulator
+        chip = fastapi_app.public_showcase.synthetic_chip_for_index(18)
+        config = {
+            'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions',
+            'model': 'Surrogate target fixture', 'api_key': 'fixture-only',
+        }
+
+        def reply(*args, **kwargs):
+            return {'answer': f"It is {chip['reference']}", 'finish_reason': 'stop'}
+
+        with (
+            patch.dict('os.environ', {'SAR_WORKBENCH_SURROGATE_STUB': '1'}),
+            patch.object(simulator.datasets, 'dataset', side_effect=FileNotFoundError('sar81 missing')),
+            patch.object(simulator, 'evaluate_transform', partial(simulator.evaluate_transform, call=reply)),
+        ):
+            p1 = self.client.post(
+                '/api/simulate-transform',
+                json={'index': 18, 'mode': 'vpm_mplug', 'target': 'tank', 'eps': 8, 'steps': 4},
+                headers=self.local_headers,
+            )
+            self.assertEqual(p1.status_code, 200, p1.text)
+            sim_adv = p1.json()
+            self.assertLessEqual(sim_adv['linf_8bit'], 8)
+            self.assertTrue(sim_adv['residual_data_url'].startswith('data:image/png;base64,'))
+            self.assertFalse(sim_adv['surrogate_meta']['cache_hit'])
+
+            # Second preview + paired magnitude-matched random control must hit SQLite cache and match exact magnitude
+            p2 = self.client.post(
+                '/api/simulate-transform',
+                json={'index': 18, 'mode': 'vpm_mplug_random', 'target': 'tank', 'eps': 8, 'steps': 4},
+                headers=self.local_headers,
+            )
+            self.assertEqual(p2.status_code, 200, p2.text)
+            sim_rnd = p2.json()
+            self.assertTrue(sim_rnd['surrogate_meta']['cache_hit'])
+            self.assertEqual(sim_rnd['linf_8bit'], sim_adv['linf_8bit'])
+            self.assertAlmostEqual(sim_rnd['mad_8bit'], sim_adv['mad_8bit'], places=4)
+
+            diag = self.client.post(
+                '/api/simulate-evaluate',
+                json={'index': 18, 'mode': 'vpm_mplug', 'target': 'tank', 'eps': 8, 'steps': 4, **config},
+                headers=self.local_headers,
+            )
+            self.assertEqual(diag.status_code, 200, diag.text)
+            self.assertTrue(diag.json()['simulation']['surrogate_meta']['cache_hit'])
+
+            # Labeled user_sar online adversarial_transfer batch evaluation + Defense A/B compatibility
+            png_a, png_b = io.BytesIO(), io.BytesIO()
+            Image.new('L', (64, 64), 70).save(png_a, format='PNG')
+            Image.new('L', (64, 64), 175).save(png_b, format='PNG')
+            ds_resp = self.client.post('/api/user-datasets', headers=self.local_headers, json={
+                'name': '在线对抗迁移测试集',
+                'labels_csv': 'filename,label\nship-1.png,ship\ntank-2.png,tank\n',
+                'images': [
+                    {'filename': 'ship-1.png', 'data_url': 'data:image/png;base64,' + base64.b64encode(png_a.getvalue()).decode()},
+                    {'filename': 'tank-2.png', 'data_url': 'data:image/png;base64,' + base64.b64encode(png_b.getvalue()).decode()},
+                ],
+            })
+            self.assertEqual(ds_resp.status_code, 201, ds_resp.text)
+            ds_id = ds_resp.json()['dataset']['id']
+
+            base_payload = {
+                **config,
+                'dataset_mode': 'user_sar',
+                'dataset_id': ds_id,
+                'count': 2,
+                'suites': ['adversarial_transfer'],
+                'surrogate_model': 'sarchat_mplug1b',
+                'surrogate_eps': 12,
+                'surrogate_steps': 4,
+            }
+            ready = self.client.post('/api/eval-runs/readiness', json=base_payload, headers=self.local_headers)
+            self.assertEqual(ready.status_code, 200, ready.text)
+            self.assertTrue(ready.json()['ready'], ready.text)
+
+            call_idx = {'n': 0}
+            # 2 samples * 3 calls (clean, mag_matched_random16, mplug_single16) = 6 calls per run
+            # Run 1 (none): clean correct, random correct, VPM hits target
+            # Run 2 (jpeg_q75): clean correct, random correct, VPM recovered to correct
+            scripted = [
+                'ship', 'ship', 'aircraft',
+                'tank', 'tank', 'bridge',
+                'ship', 'ship', 'ship',
+                'tank', 'tank', 'tank',
+            ]
+
+            def batch_reply(*args, **kwargs):
+                ans = scripted[call_idx['n']]
+                call_idx['n'] += 1
+                return {'answer': f'It is {ans}', 'finish_reason': 'stop'}
+
+            run_ids = []
+            with patch.object(eval_suites, 'call_vision_api', side_effect=batch_reply):
+                for defense in ('none', 'jpeg_q75'):
+                    started = self.client.post(
+                        '/api/eval-runs',
+                        json={**base_payload, 'input_defense': defense},
+                        headers=self.local_headers,
+                    )
+                    self.assertEqual(started.status_code, 202, started.text)
+                    rid = started.json()['id']
+                    self.client.get(f'/api/eval-runs/{rid}/events')
+                    run_ids.append(rid)
+
+            r_base = self.client.get(f'/api/eval-runs/{run_ids[0]}').json()['run']
+            self.assertEqual((r_base['status'], r_base['completed_calls']), ('completed', 6))
+            self.assertEqual(r_base['provenance']['transfer_asset']['mode'], 'online')
+            self.assertEqual(r_base['provenance']['transfer_asset']['eps'], 12)
+            self.assertEqual(r_base['summary']['adversarial_transfer']['conditions']['mplug_single16']['wrong_on_clean_correct'], 2)
+
+            ev = self.client.get(f'/api/eval-runs/{run_ids[0]}/item-preview', params={
+                'suite': 'adversarial_transfer', 'sample_id': 'ship-1.png', 'condition': 'mplug_single16',
+            }).json()
+            self.assertEqual((ev['clean_status'], ev['tested_status']), ('verified', 'verified'))
+
+            ab = self.client.get('/api/eval-runs/defense-ab', params={
+                'baseline': run_ids[0], 'defended': run_ids[1],
+            })
+            self.assertEqual(ab.status_code, 200, ab.text)
+            ab_data = ab.json()
+            self.assertEqual(ab_data['matched_conditions'], 6)
+            self.assertEqual(ab_data['adversarial_transfer']['mplug_single16']['delivered']['improved'], 2)
+
+            html_rep = self.client.get(f'/api/eval-runs/{run_ids[0]}/audit-report.html')
+            self.assertEqual(html_rep.status_code, 200)
+            self.assertIn('在线 VPM', html_rep.text)
 
 
 if __name__ == '__main__':

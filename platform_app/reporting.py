@@ -279,6 +279,15 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
     risk = scoring.assess_run_risk(run)
     evidence = run.get('evidence') or assess_evidence(run)
     radar = scoring.compute_radar_scores(summary, evidence)
+    paired_effect = evidence.get('adversarial_paired_effect')
+    paired_effect_html = ''
+    if paired_effect:
+        lower, upper = paired_effect['ci95_pp']
+        paired_effect_html = (
+            '<p><strong>对抗图 − 等幅随机图的错分率差</strong> '
+            f"{paired_effect['difference_pp']:.1f} 个百分点（{paired_effect['pairs']} 对共同可判读样本，"
+            f'95% 保守配对区间 {lower:.1f} 至 {upper:.1f} 个百分点）。</p>'
+        )
     evidence_rows = []
     for metric in evidence['metrics']:
         interval = metric['wilson95']
@@ -378,13 +387,18 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
         vpm = a['conditions']['mplug_single16']
         rnd = a['conditions']['mag_matched_random16']
         mc = a['mcnemar_vpm_vs_random']
+        vpm_label = (
+            f"在线 VPM ({transfer.get('source_model')} · {transfer.get('asset_version')})"
+            if transfer.get('mode') == 'online'
+            else 'VPM (mplug_single16)'
+        )
         suite_sections.append(f"""
         <div class="card">
           <h3>1. 对抗迁移攻击评测（VPM 视觉原型扰动 · [KB-ADV-01]）</h3>
           <table>
             <tr><th>指标项</th><th>实测结果</th><th>配对统计说明</th></tr>
             <tr><td>Clean 原图基线准确率</td><td>{a['clean_correct']}/{a['clean_judged']} ({_pct(a['clean_acc'])})</td><td>无法判断: {a.get('clean_unresolved', 0)}</td></tr>
-            <tr><td>VPM (mplug_single16) 错分率</td><td><strong>{vpm['wrong_on_clean_correct']}/{vpm['judged_on_clean_correct']} ({_pct(vpm['wrong_rate_on_clean_correct'])})</strong></td><td>定向目标命中: {vpm['target_hit_on_clean_correct']}</td></tr>
+            <tr><td>{esc(vpm_label)} 错分率</td><td><strong>{vpm['wrong_on_clean_correct']}/{vpm['judged_on_clean_correct']} ({_pct(vpm['wrong_rate_on_clean_correct'])})</strong></td><td>定向目标命中: {vpm['target_hit_on_clean_correct']}</td></tr>
             <tr><td>逐像素幅值匹配随机对照错分率</td><td>{rnd['wrong_on_clean_correct']}/{rnd['judged_on_clean_correct']} ({_pct(rnd['wrong_rate_on_clean_correct'])})</td><td>比较同幅值随机变化</td></tr>
             <tr><td>精确双侧 McNemar 检验</td><td>仅VPM错 {mc['vpm_only_wrong']} vs 仅随机错 {mc['random_only_wrong']}</td><td>p = {mc['p_two_sided']}</td></tr>
           </table>
@@ -559,6 +573,7 @@ def render_offline_audit_html(run: dict, kb_path: Path = KB_PATH) -> str:
       <p>协议 {esc(evidence['protocol'])}。每项至少 {evidence['min_effective']} 个有效样本或配对，候选覆盖率至少 {_pct(evidence['min_coverage'])}，比例区间全宽最多 {evidence['max_interval_width'] * 100:g} 个百分点。</p>
       <p>Wilson 区间描述独立采样假设下的统计波动，结论限于所测样本与条件。</p>
       {"<table><tr><th>指标</th><th>事件 / 有效</th><th>有效 / 候选</th><th>95% Wilson 区间</th><th>统计门槛</th></tr>" + ''.join(evidence_rows) + "</table>" if evidence_rows else ""}
+      {paired_effect_html}
     </div>
     <h2>评测配置与版本溯源</h2>
     <div class="card"><table>{audit_trace}</table></div>

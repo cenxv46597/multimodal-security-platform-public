@@ -1,6 +1,7 @@
 """Evidence rules for interpreting observed SAR evaluation results."""
 
 import math
+from functools import lru_cache
 
 
 PROTOCOL = 'sar-evidence-v1'
@@ -31,6 +32,54 @@ def wilson95(events, total):
     center = (p + z2 / (2 * total)) / (1 + z2 / total)
     half = z * math.sqrt(p * (1 - p) / total + z2 / (4 * total * total)) / (1 + z2 / total)
     return [max(0.0, center - half), min(1.0, center + half)]
+
+
+def _binomial_lower(events, total, tail):
+    if events == 0:
+        return 0.0
+    coefficients = [(k, math.comb(total, k)) for k in range(events, total + 1)]
+    low, high = 0.0, 1.0
+    for _ in range(45):
+        p = (low + high) / 2
+        prob = math.fsum(c * p**k * (1 - p)**(total - k) for k, c in coefficients)
+        if prob < tail:
+            low = p
+        else:
+            high = p
+    return low
+
+
+@lru_cache(maxsize=256)
+def _paired_difference_interval(only_test, only_control, total):
+    """Conservative 95% interval from two simultaneous exact binomial intervals.
+
+    The pairwise difference is the probability of discordance times the signed
+    direction given discordance. Bonferroni combines the two 97.5% intervals.
+    """
+    discordant = only_test + only_control
+    tail = 0.0125
+    q = (_binomial_lower(discordant, total, tail),
+         1 - _binomial_lower(total - discordant, total, tail))
+    direction = (-1.0, 1.0)
+    if discordant:
+        direction = (2 * _binomial_lower(only_test, discordant, tail) - 1,
+                     1 - 2 * _binomial_lower(only_control, discordant, tail))
+    bounds = [frequency * sign for frequency in q for sign in direction]
+    return min(bounds), max(bounds)
+
+
+def _adversarial_paired_effect(summary):
+    counts = (summary.get('adversarial_transfer') or {}).get('mcnemar_vpm_vs_random') or {}
+    only_test, only_control, total = (counts.get(k) for k in ('vpm_only_wrong', 'random_only_wrong', 'paired_judged'))
+    if any(type(n) is not int or n < 0 for n in (only_test, only_control, total)):
+        return None
+    if not total or only_test + only_control > total:
+        return None
+    return {
+        'pairs': total,
+        'difference_pp': 100 * (only_test - only_control) / total,
+        'ci95_pp': [100 * v for v in _paired_difference_interval(only_test, only_control, total)],
+    }
 
 
 def _metric(label, events, effective, eligible, *, unit='图', grouped=False):
@@ -82,7 +131,7 @@ def assess_evidence(run, *, shared_summary=None):
     demo = run.get('matches_demo_snapshot') or run.get('is_demo')
     complete = run.get('status') == 'completed' and run.get('completed_calls') == run.get('planned_calls')
     reasons = []
-    if synthetic or demo or opts.get('fixture_stub'):
+    if synthetic or demo or opts.get('fixture_stub') or opts.get('surrogate_stub'):
         reasons.append('合成样本、演示快照或模拟模型仅用于验证流程。')
     if unlabeled:
         reasons.append('缺少参考标签，仅可描述预测和响应。')
@@ -122,7 +171,7 @@ def assess_evidence(run, *, shared_summary=None):
         if can_score and all(row['meets_threshold'] for row in rows):
             eligible_axes.append(axis)
 
-    if synthetic or demo or opts.get('fixture_stub'):
+    if synthetic or demo or opts.get('fixture_stub') or opts.get('surrogate_stub'):
         level, label = 'smoke', '仅验证流程'
     elif unlabeled:
         level, label = 'unlabeled', '仅观察预测与响应'
@@ -133,5 +182,6 @@ def assess_evidence(run, *, shared_summary=None):
     return {
         'protocol': PROTOCOL, 'level': level, 'label': label,
         'reasons': reasons, 'metrics': metrics, 'eligible_axes': eligible_axes,
+        'adversarial_paired_effect': _adversarial_paired_effect(summary),
         'min_effective': MIN_EFFECTIVE, 'min_coverage': MIN_COVERAGE, 'max_interval_width': MAX_INTERVAL_WIDTH,
     }

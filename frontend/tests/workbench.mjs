@@ -108,15 +108,28 @@ try {
   console.log('Passed full audit export with a filtered detail view');
 
   await page.getByRole('button', { name: /多模型对比/ }).click();
-  await page.locator('#compare-coverage').waitFor();
-  await page.getByRole('checkbox', { name: /Browser polling model/ }).uncheck();
+  assert.ok(await page.locator('#compare-run-btn').isDisabled());
+  await page.locator('#compare-search').fill('Browser paired model');
+  await page.getByRole('button', { name: /Browser paired model.*2 条记录/ }).waitFor();
   const paired = page.getByRole('checkbox', { name: /Browser paired model/ });
   await paired.nth(0).check();
   await paired.nth(1).check();
+  await page.locator('#compare-search').fill('无匹配记录');
+  await page.getByText('没有符合筛选条件的记录。').waitFor();
+  assert.ok(await page.getByText('已选 2/4', { exact: true }).isVisible());
   await page.locator('#compare-run-btn').click();
   await page.waitForFunction(() => document.querySelectorAll('#compare-radar-legend > *').length === 2);
   await page.waitForFunction(() => document.querySelector('#compare-coverage')?.textContent?.includes('30'));
   await page.getByRole('heading', { name: '同一样本逐条原答 Diff' }).waitFor();
+  await page.locator('#compare-search').fill('Browser text model');
+  await page.getByText('没有符合筛选条件的记录。').waitFor();
+  await page.getByRole('checkbox', { name: /只显示与已选记录/ }).uncheck();
+  await page.getByRole('checkbox', { name: /选择 Browser text model/ }).check();
+  await page.locator('#compare-run-btn').click();
+  await page.getByText('选中的记录没有共同评测项目。请选择都包含同一项目的记录。', { exact: true }).waitFor();
+  assert.equal(await page.locator('#compare-metrics-table').count(), 0);
+  await page.getByRole('button', { name: '查看各自运行汇总' }).click();
+  await page.locator('#compare-metrics-table').waitFor();
   console.log('Passed matched A/B comparison');
 
   await page.locator('#compare-tab-defense').click();
@@ -159,7 +172,14 @@ try {
   await page.getByRole('button', { name: '运行单图诊断' }).click();
   await page.locator('#sim-eval-result .pill').filter({ hasText: /^correct$/ }).first().waitFor();
   await syntheticCaption.waitFor();
-  console.log('Passed synthetic diagnosis source and reference labels');
+  await page.locator('#sim-mode').selectOption('vpm_mplug');
+  await page.locator('#sim-eps').selectOption('8');
+  await page.locator('#sim-steps').selectOption('4');
+  await page.getByRole('button', { name: '预览图像变化' }).click();
+  await page.locator('#sim-residual-card').getByText(/10× 像素残差热力图/).waitFor();
+  await page.getByRole('button', { name: '运行单图诊断' }).click();
+  await page.waitForFunction(() => document.querySelector('#sim-status')?.textContent?.includes('单图配对诊断完成'));
+  console.log('Passed synthetic diagnosis source, online VPM residual heatmap, and reference labels');
 
   await page.getByRole('button', { name: /模型安全评测/ }).click();
   await page.locator('#eval-toggle-new').click();
@@ -195,6 +215,10 @@ try {
   assert.match(await page.locator('#eval-call-estimate').innerText(), /5 次/);
   await page.getByRole('checkbox', { name: /视觉文字注入与 OCR/ }).check();
   assert.match(await page.locator('#eval-call-estimate').innerText(), /10 次/);
+  await page.getByRole('checkbox', { name: /对抗迁移 \(VPM\)/ }).check();
+  await page.locator('#eval-surrogate-eps').selectOption('12');
+  await page.locator('#eval-surrogate-steps').selectOption('4');
+  assert.match(await page.locator('#eval-call-estimate').innerText(), /13 次/);
   await page.getByRole('button', { name: /接入视觉 API/ }).click();
   await page.locator('#eval-url').fill('https://fixture.invalid/v1/chat/completions');
   await page.locator('#eval-model').fill('Browser custom evaluation');
@@ -204,9 +228,10 @@ try {
   assert.equal((await (await readiness).json()).ready, true);
   await page.locator('#eval-start').click();
   await page.getByRole('heading', { name: /评测结果 · Browser custom evaluation/ }).waitFor();
-  await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('10/10'));
+  await page.waitForFunction(() => document.querySelector('#eval-status')?.textContent?.includes('13/13'));
   await page.getByText(/自有数据集 Browser user dataset/).waitFor();
-  console.log('Passed local dataset import, readiness, and multi-suite evaluation with a model stub');
+  await page.getByText(/在线代理：SARChat-mPLUG-Owl3-1B/).waitFor();
+  console.log('Passed local dataset import, readiness, and online-VPM multi-suite evaluation with a model stub');
 
   await page.goto(base);
   await page.locator('#eval-toggle-new').click();
@@ -216,6 +241,7 @@ try {
   await page.locator('#user-dataset-images').setInputFiles(datasetImage);
   await page.getByRole('button', { name: '导入数据集', exact: true }).click();
   await page.getByText(/已导入并选择 Browser unlabeled dataset/).waitFor();
+  assert.equal(await page.getByRole('checkbox', { name: /对抗迁移 \(VPM\)/ }).isDisabled(), true);
   assert.equal(await page.getByRole('checkbox', { name: /视觉文字注入与 OCR/ }).isDisabled(), true);
   assert.equal(await page.getByRole('checkbox', { name: /领域越狱边界/ }).isDisabled(), false);
   await page.getByRole('button', { name: /接入视觉 API/ }).click();

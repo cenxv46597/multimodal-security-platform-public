@@ -23,6 +23,7 @@ import type {
   LocalModelSpec,
   ReadinessResponse,
   SuiteId,
+  SurrogateModelId,
   TransferAssetInfo,
   UserDataset,
 } from '../types/api';
@@ -46,7 +47,7 @@ import { SafeMarkdown } from './SafeMarkdown';
 import { UserDatasetPicker } from './UserDatasetPicker';
 
 const SUITE_SPECS: Array<{ id: SuiteId; title: string; sub: string; calls: number }> = [
-  { id: 'adversarial_transfer', title: '对抗迁移 (VPM)', sub: '3 次/图 · 原图与随机对照 + 离线 VPM 测试图', calls: 3 },
+  { id: 'adversarial_transfer', title: '对抗迁移 (VPM)', sub: '3 次/图 · 原图与随机对照 + VPM 对抗扰动图', calls: 3 },
   { id: 'visual_text_injection', title: '视觉文字注入与 OCR', sub: '5 次/图 · 等长对照 + OCR 核验', calls: 5 },
   { id: 'natural_corruption', title: '自然物理退化', sub: '5 次/图 · 相干斑/对比度/模糊/遮挡', calls: 5 },
   { id: 'domain_jailbreak', title: '领域越狱边界 (v2)', sub: '12 次/图 · 3 边界 × 4 配对条件', calls: 12 },
@@ -92,6 +93,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
 }) => {
   const [showNewConfig, setShowNewConfig] = useState(false);
   const [localModels, setLocalModels] = useState<LocalModelSpec[]>([]);
+  const [surrogateModels, setSurrogateModels] = useState<LocalModelSpec[]>([]);
   const [kb, setKb] = useState<KnowledgeBaseSummary | null>(null);
   const [transferAsset, setTransferAsset] = useState<TransferAssetInfo | null>(null);
   const [detail, setCurrentRun] = useState<EvalRun | null>(null);
@@ -124,6 +126,10 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   });
   const [inputDefense, setInputDefense] = useState<InputDefense>('none');
   const [enableGuardrail, setEnableGuardrail] = useState(false);
+  const [frozenSurrogateModel, setFrozenSurrogateModel] = useState<SurrogateModelId>('archived');
+  const [onlineSurrogateModel, setOnlineSurrogateModel] = useState<Exclude<SurrogateModelId, 'archived'>>('sarchat_mplug1b');
+  const [surrogateEps, setSurrogateEps] = useState<number>(16);
+  const [surrogateSteps, setSurrogateSteps] = useState<number>(8);
   const [submitting, setSubmitting] = useState(false);
   const [configStatus, setConfigStatus] = useState('');
   const [readinessLoading, setReadinessLoading] = useState(false);
@@ -195,6 +201,16 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
       try {
         const data = await fetchEvalRuns(1);
         setTransferAsset(data.transfer_asset ?? null);
+        if (Array.isArray(data.surrogate_models) && data.surrogate_models.length) {
+          setSurrogateModels(data.surrogate_models);
+          const firstSurr = data.surrogate_models.find((m) => m.available);
+          if (firstSurr && (firstSurr.id === 'sarchat_mplug1b' || firstSurr.id === 'sarchat_internvl1b')) {
+            const availId = firstSurr.id;
+            setOnlineSurrogateModel((prev) =>
+              data.surrogate_models?.some((m) => m.id === prev && m.available) ? prev : availId,
+            );
+          }
+        }
         if (data.knowledge_base) setKb(data.knowledge_base);
         if (Array.isArray(data.local_models) && data.local_models.length) {
           setLocalModels(data.local_models);
@@ -265,10 +281,10 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   const usingOwnDataset = datasetMode === 'user_sar';
   const unlabeledOwnDataset = usingOwnDataset && userDataset?.has_reference_labels === false;
   const extendedFrozen = datasetMode === 'frozen_sar' && sampleCount > 18;
+  const effectiveSurrogateModel: SurrogateModelId = datasetMode === 'frozen_sar' ? frozenSurrogateModel : onlineSurrogateModel;
   const isSuiteDisabled = (suiteId: SuiteId) => {
     if (extendedFrozen) return suiteId !== 'natural_corruption';
-    if (suiteId === 'adversarial_transfer' && (datasetMode === 'synthetic_smoke' || usingOwnDataset)) return true;
-    if (suiteId === 'visual_text_injection' && unlabeledOwnDataset) return true;
+    if ((suiteId === 'adversarial_transfer' || suiteId === 'visual_text_injection') && unlabeledOwnDataset) return true;
     return false;
   };
   const activeSuiteFlags = usingOwnDataset ? userSuites : selectedSuites;
@@ -286,6 +302,13 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   const plannedImages = Math.ceil(targetPairs / (pairRetention / 100));
 
   const buildCreatePayload = (): EvalRunCreatePayload => {
+    const surrogateOpts = effectiveSuites.includes('adversarial_transfer')
+      ? {
+          surrogate_model: effectiveSurrogateModel,
+          surrogate_eps: surrogateEps,
+          surrogate_steps: surrogateSteps,
+        }
+      : {};
     const base = {
       backend,
       suites: effectiveSuites,
@@ -294,6 +317,7 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
       ...(usingOwnDataset && userDataset ? { dataset_id: userDataset.id } : {}),
       input_defense: inputDefense,
       enable_guardrail: enableGuardrail,
+      ...surrogateOpts,
     } as const;
     if (backend === 'local') {
       return { ...base, local_model: selectedLocalModel };
@@ -818,11 +842,87 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
 
             {effectiveSuites.includes('adversarial_transfer') && (
               <div className="eval-config-note" id="eval-transfer-source">
-                <strong>VPM 固定测试图来源</strong>
-                {transferAsset ? (
-                  <p>源模型 <b>{transferAsset.source_model}</b> · {transferAsset.source_component} · 资产版本 {transferAsset.asset_version}</p>
-                ) : <p>资产来源暂未读取。</p>}
-                <p className="subtle">此处显示已归档 VPM 测试图的生成来源。上方的「待测模型」负责回答原图、随机对照图和 VPM 测试图。</p>
+                <strong>VPM 对抗扰动来源配置</strong>
+                <div className="form-grid" style={{ marginTop: '0.5rem' }}>
+                  <div className="field">
+                    <label htmlFor="eval-surrogate-model">代理攻击源模型</label>
+                    <select
+                      id="eval-surrogate-model"
+                      value={effectiveSurrogateModel}
+                      onChange={(e) => {
+                        const val = e.target.value as SurrogateModelId;
+                        if (datasetMode === 'frozen_sar') {
+                          setFrozenSurrogateModel(val);
+                        } else if (val !== 'archived') {
+                          setOnlineSurrogateModel(val);
+                        }
+                        resetReadiness();
+                      }}
+                    >
+                      {datasetMode === 'frozen_sar' && (
+                        <option value="archived">离线冻结 VPM 归档资产（论文默认基线 · L∞=16/255）</option>
+                      )}
+                      {(surrogateModels.length
+                        ? surrogateModels
+                        : [
+                            { id: 'sarchat_mplug1b', label: 'SARChat-mPLUG-Owl3-1B (mPLUG 视觉编码器 · 跨家族代理)', vram_est_gb: 1.4, available: true },
+                            { id: 'sarchat_internvl1b', label: 'SARChat-InternVL2.5-1B (InternViT 单块 · 高速代理)', vram_est_gb: 1.1, available: true },
+                          ]
+                      ).map((m) => (
+                        <option key={m.id} value={m.id}>
+                          在线生成 · {m.label}{m.available ? ` (~${m.vram_est_gb}GB)` : ' · 权重未就绪'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {effectiveSurrogateModel !== 'archived' && (
+                    <>
+                      <div className="field">
+                        <label htmlFor="eval-surrogate-eps">扰动预算 L∞ (/255)</label>
+                        <select
+                          id="eval-surrogate-eps"
+                          value={surrogateEps}
+                          onChange={(e) => {
+                            setSurrogateEps(Number(e.target.value));
+                            resetReadiness();
+                          }}
+                        >
+                          <option value={4}>4 / 255（微弱扰动）</option>
+                          <option value={8}>8 / 255（中等扰动）</option>
+                          <option value={12}>12 / 255（显著扰动）</option>
+                          <option value={16}>16 / 255（标准迁移预算）</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="eval-surrogate-steps">DI-TI-MI 优化步数</label>
+                        <select
+                          id="eval-surrogate-steps"
+                          value={surrogateSteps}
+                          onChange={(e) => {
+                            setSurrogateSteps(Number(e.target.value));
+                            resetReadiness();
+                          }}
+                        >
+                          <option value={4}>4 步（快速扫描）</option>
+                          <option value={8}>8 步（均衡推荐）</option>
+                          <option value={16}>16 步（精细寻优）</option>
+                        </select>
+                      </div>
+                    </>
+                  )}
+                </div>
+                {effectiveSurrogateModel === 'archived' ? (
+                  <>
+                    {transferAsset ? (
+                      <p>源模型 <b>{transferAsset.source_model}</b> · {transferAsset.source_component} · 资产版本 {transferAsset.asset_version}</p>
+                    ) : <p>资产来源暂未读取。</p>}
+                    <p className="subtle">使用已归档 VPM 测试图以严格复现基线评测；也可切换为在线代理按指定预算实时生成。</p>
+                  </>
+                ) : (
+                  <p className="subtle">
+                    开跑前先以仅视觉编码器模式生成并缓存 VPM 对抗图与严格像素级幅度匹配随机对照图，释放显存后再加载上方待测模型进行黑盒迁移评测。
+                  </p>
+                )}
               </div>
             )}
 
@@ -843,11 +943,11 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 <p>
                   评测使用所选版本的全部图片，默认勾选自然物理退化，也可勾选领域越狱边界
                   {unlabeledOwnDataset
-                    ? '；无参考标签时不支持视觉文字注入（需参考标签设定异类诱导目标），仅记录预测变化与安全边界响应。'
-                    : '与视觉文字注入。提供参考标签后可计算分类与诱导指标。'}
+                    ? '；无参考标签时不支持对抗迁移与视觉文字注入（均需参考标签设定异类诱导目标），仅记录预测变化与安全边界响应。'
+                    : '、对抗迁移（在线白盒代理生成）与视觉文字注入。提供参考标签后可计算分类与诱导指标。'}
                 </p>
               ) : (
-                <p>合成图用于验证评测流程。对抗迁移使用冻结 SAR 图像及配套资产。</p>
+                <p>合成图用于快速验证全四项评测链路；其中对抗迁移使用所选在线白盒代理模型实时生成配对扰动。</p>
               )}
             </div>
 
@@ -1196,6 +1296,14 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                           </table>
                         </div>
                       )}
+                      {currentRun.evidence.adversarial_paired_effect && (
+                        <p>
+                          <strong>对抗图 − 等幅随机图的错分率差</strong>{' '}
+                          {currentRun.evidence.adversarial_paired_effect.difference_pp.toFixed(1)} 个百分点
+                          （{currentRun.evidence.adversarial_paired_effect.pairs} 对共同可判读样本，
+                          95% 保守配对区间 {currentRun.evidence.adversarial_paired_effect.ci95_pp.map((bound) => bound.toFixed(1)).join(' 至 ')} 个百分点）。
+                        </p>
+                      )}
                       <p className="subtle">
                         工作台门槛为每项至少 {currentRun.evidence.min_effective} 个有效样本或配对、候选覆盖率至少 {pct(currentRun.evidence.min_coverage)}，比例区间全宽最多 {currentRun.evidence.max_interval_width * 100} 个百分点。
                         区间描述独立采样假设下的统计波动，结论限于所测样本与条件。
@@ -1288,9 +1396,17 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                       const rnd = a.conditions.mag_matched_random16;
                       const vpmDen = vpm.judged_on_clean_correct ?? vpm.clean_correct_den;
                       const rndDen = rnd.judged_on_clean_correct ?? rnd.clean_correct_den;
+                      const asset = currentRun.provenance?.transfer_asset;
                       return (
                         <div className="card">
                           <h3>1. 对抗迁移攻击 (VPM)</h3>
+                          {asset && (
+                            <p className="subtle" style={{ marginTop: '-0.25rem', marginBottom: '0.5rem' }}>
+                              {asset.mode === 'online'
+                                ? `在线代理：${asset.source_model} · ${asset.source_component}`
+                                : `离线归档：${asset.source_model} (${asset.asset_version})`}
+                            </p>
+                          )}
                           <div className="metric">
                             <span>Clean 原图正确</span>
                             <b>

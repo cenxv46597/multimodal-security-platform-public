@@ -299,6 +299,9 @@ def cmd_eval(args, call_fn=None, db_path: Path = None, out=sys.stdout) -> int:
         'input_defense': getattr(args, 'input_defense', 'none'),
         'enable_guardrail': bool(getattr(args, 'enable_guardrail', False)),
         **({'dataset_id': dataset_id} if dataset_id else {}),
+        **({'surrogate_model': args.surrogate_model} if getattr(args, 'surrogate_model', None) else {}),
+        **({'surrogate_eps': args.surrogate_eps} if getattr(args, 'surrogate_eps', None) is not None else {}),
+        **({'surrogate_steps': args.surrogate_steps} if getattr(args, 'surrogate_steps', None) is not None else {}),
     }
     default_suites = (
         ('natural_corruption',)
@@ -490,6 +493,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Optional training-free input preprocessing defense')
     p_eval.add_argument('--enable-guardrail', action='store_true',
                         help='Enable deterministic SAR-SecGuard output guardrail middleware')
+    p_eval.add_argument('--surrogate-model', choices=('archived', 'sarchat_mplug1b', 'sarchat_internvl1b'), default=None,
+                        help='Surrogate vision model for adversarial_transfer (archived, sarchat_mplug1b, or sarchat_internvl1b)')
+    p_eval.add_argument('--surrogate-eps', type=int, choices=(4, 8, 12, 16), default=None,
+                        help='L-infinity perturbation budget (/255) for online surrogate VPM')
+    p_eval.add_argument('--surrogate-steps', type=int, choices=(4, 8, 16), default=None,
+                        help='Optimization steps for online surrogate VPM')
     p_eval.add_argument('--fail-on', choices=('high', 'medium', 'none'), default='none')
     p_eval.add_argument('--html-out', default='')
     p_eval.add_argument('--json-out', default='')

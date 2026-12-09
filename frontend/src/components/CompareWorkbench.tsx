@@ -1,11 +1,34 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { compareEvalRuns, fetchEvalRuns } from '../api/client';
-import type { CompareRunsResponse, ConditionMetric, EvalRun, EvalSummary, SuiteId } from '../types/api';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { compareEvalRuns, fetchEvalCompareOptions } from '../api/client';
+import type { CompareRunsResponse, ConditionMetric, EvalCompareOption, EvalRun, EvalSummary, SuiteId } from '../types/api';
 import { demoRunLabel, RADAR_AXES, RUN_STATE_LABELS, runSetupLabel, SUITE_LABELS } from '../utils/format';
 import { DefenseAbPanel } from './DefenseAbPanel';
 import { RadarChart } from './RadarChart';
 
 const PALETTE = ['#0f766e', '#2563eb', '#d97706', '#dc2626'];
+const recordTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const modelKey = (run: EvalCompareOption) => JSON.stringify([run.model_name, run.endpoint]);
+
+function pairingIssue(runs: EvalCompareOption[]): string {
+  if (runs.length < 2) return '';
+  const suites = runs[0].suites.filter((suite) => runs.every((run) => run.suites.includes(suite)));
+  if (!suites.length) return '没有共同评测项目';
+  const options = runs.map((run) => run.options);
+  const differs = (get: (option: EvalCompareOption['options']) => unknown) =>
+    new Set(options.map(get)).size > 1;
+  if (differs((o) => o.dataset_mode) || differs((o) => o.dataset_id)) return '样本来源或数据集版本不同';
+  if (differs((o) => o.dataset_protocol) || differs((o) => o.metric_protocol) || differs((o) => o.fixture_stub) ||
+      (options[0].dataset_protocol === 'synthetic_smoke_legacy' && new Set(runs.map((run) => run.sample_count)).size > 1)) {
+    return '样本协议或判读设置不同';
+  }
+  if (suites.every((suite) => suite === 'visual_text_injection' && differs((o) => o.visual_text_layout) ||
+      suite === 'adversarial_transfer' && differs((o) => JSON.stringify([
+        o.surrogate_model ?? 'archived', o.surrogate_eps ?? 16, o.surrogate_steps ?? 16, o.surrogate_stub ?? false,
+      ])))) {
+    return '共同项目的横幅版式或 VPM 配置不同';
+  }
+  return '';
+}
 
 function observedRate(rate: number | null | undefined, num: number | undefined, den: number | undefined): string {
   if (typeof rate !== 'number' || !Number.isFinite(rate)) {
@@ -22,15 +45,18 @@ const hitRate = (c?: ConditionMetric) =>
   observedRate(c?.target_hit_rate_on_cb, c?.target_hit_on_cb, c?.judged_on_cb ?? c?.cb_den);
 
 export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
-  const [runs, setRuns] = useState<EvalRun[]>([]);
+  const [runs, setRuns] = useState<EvalCompareOption[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [query, setQuery] = useState('');
+  const [pickerSuite, setPickerSuite] = useState<SuiteId | ''>('');
+  const [modelSelection, setModelSelection] = useState('');
+  const [compatibleOnly, setCompatibleOnly] = useState(true);
   const [scope, setScope] = useState<'shared' | 'full'>('shared');
   const [suiteFilter, setSuiteFilter] = useState('');
   const [onlyDivergent, setOnlyDivergent] = useState(true);
   const [modeTab, setModeTab] = useState<'multi' | 'defense'>('multi');
   const [statusText, setStatusText] = useState('正在加载历史评测记录…');
   const [comparison, setComparison] = useState<CompareRunsResponse | null>(null);
-  const initializedRef = useRef(false);
   const wasActiveRef = useRef(false);
   const seqRef = useRef(0);
 
@@ -57,57 +83,63 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
   );
 
   const loadPicker = useCallback(
-    async (autoRun = false) => {
+    async () => {
       try {
-        const data = await fetchEvalRuns(40);
-        const eligible = (data.runs || []).filter((r) => r.completed_calls > 0);
+        const eligible = await fetchEvalCompareOptions();
         setRuns(eligible);
         const eligibleIds = new Set(eligible.map((r) => r.id));
         setComparison((previous) => previous?.runs.every((r) => eligibleIds.has(r.id)) ? previous : null);
-        let nextSelected = selectedIds.filter((id) => eligibleIds.has(id));
-        if (eligible.length < 2) {
-          setSelectedIds(nextSelected);
-          setStatusText('当前已完成条目的评测记录不足 2 条，请先在「模型安全评测」完成至少 2 次评测。');
-          return;
-        }
-        if (autoRun && nextSelected.length < 2) {
-          const seen = new Set<string>();
-          nextSelected = [];
-          for (const r of eligible) {
-            if (nextSelected.length >= 3) break;
-            const key = JSON.stringify([r.model_name, r.endpoint, r.options?.input_defense, r.options?.enable_guardrail]);
-            if (!seen.has(key)) {
-              seen.add(key);
-              nextSelected.push(r.id);
-            }
-          }
-          if (nextSelected.length < 2) {
-            nextSelected = eligible.slice(0, 2).map((r) => r.id);
-          }
-        }
-        setSelectedIds(nextSelected);
-        setStatusText(`已加载 ${eligible.length} 条可对比记录，可勾选 2–4 条并点击「开始对比」。`);
-        if (autoRun && nextSelected.length >= 2) {
-          await executeCompare(nextSelected, suiteFilter, onlyDivergent);
-        }
+        setSelectedIds((previous) => previous.filter((id) => eligibleIds.has(id)));
+        setStatusText(eligible.length >= 2
+          ? ''
+          : '当前有完成条目的评测记录不足 2 条。');
       } catch (err) {
         setStatusText(`加载评测记录失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [executeCompare, onlyDivergent, selectedIds, suiteFilter],
+    [],
   );
 
   useEffect(() => {
     const entering = active && !wasActiveRef.current;
     wasActiveRef.current = active;
-    if (entering) {
-      const autoRun = !initializedRef.current;
-      initializedRef.current = true;
-      void loadPicker(autoRun);
-    }
+    if (entering) void loadPicker();
   }, [active, loadPicker]);
 
+  const selected = useMemo(() => selectedIds.flatMap((id) => {
+    const run = runs.find((candidate) => candidate.id === id);
+    return run ? [run] : [];
+  }), [runs, selectedIds]);
+  const selectionIssue = pairingIssue(selected);
+  const groups = useMemo(() => {
+    const matching = new Map<string, EvalCompareOption[]>();
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    for (const run of runs) {
+      if (pickerSuite && !run.suites.includes(pickerSuite)) continue;
+      if (compatibleOnly && !selectedIds.includes(run.id) && pairingIssue([...selected, run])) continue;
+      const text = [run.model_name, run.endpoint, run.id, runSetupLabel(run),
+        recordTime.format(run.created_at * 1000), ...run.suites.map((suite) => SUITE_LABELS[suite])].join(' ').toLowerCase();
+      if (!terms.every((term) => text.includes(term))) continue;
+      const key = modelKey(run);
+      const records = matching.get(key);
+      if (records) records.push(run);
+      else matching.set(key, [run]);
+    }
+    return matching;
+  }, [runs, query, pickerSuite, compatibleOnly, selectedIds, selected]);
+  const activeModel = groups.has(modelSelection) ? modelSelection : groups.keys().next().value;
+  const activeRecords = activeModel ? groups.get(activeModel) ?? [] : [];
+
+  function toggleRecord(id: string) {
+    if (!selectedIds.includes(id) && selectedIds.length >= 4) return;
+    seqRef.current += 1;
+    setComparison(null);
+    setStatusText('');
+    setSelectedIds((previous) => previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id]);
+  }
+
   const isShared = scope === 'shared';
+  const showSharedResult = !isShared || Boolean(comparison?.shared_coverage.completed_items);
   const effectiveRuns: EvalRun[] = comparison
     ? isShared
       ? comparison.runs.map((r) => ({
@@ -195,7 +227,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
         <div>
           <p className="eyebrow">MODEL COMPARISON &amp; DIFF</p>
           <h1 id="compare-title">多模型安全横向对比</h1>
-          <p className="page-sub">勾选 2–4 条评测记录，按严格共同分母对比核心指标、叠加雷达图与同一样本原答分歧（支持裸模型 vs 防护链 A/B 对比）。</p>
+          <p className="page-sub">按模型浏览评测历史，选择 2–4 条记录比较共同样本和原答差异。</p>
         </div>
         <div className="head-actions">
           {modeTab === 'multi' && (
@@ -203,12 +235,13 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
               id="compare-run-btn"
               type="button"
               className="btn-primary"
+              disabled={selectedIds.length < 2}
               onClick={() => void executeCompare(selectedIds, suiteFilter, onlyDivergent)}
             >
               开始对比 →
             </button>
           )}
-          <button id="compare-refresh-btn" type="button" className="btn-ghost" onClick={() => void loadPicker(false)}>
+          <button id="compare-refresh-btn" type="button" className="btn-ghost" onClick={() => void loadPicker()}>
             刷新记录
           </button>
         </div>
@@ -245,7 +278,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
       <div className="surface-card">
         <div className="card-head">
           <div>
-            <h2>选择待对比的评测记录（2–4 条）</h2>
+            <h2>查找评测记录</h2>
             <p id="compare-status" className="subtle" role="status">
               {statusText}
             </p>
@@ -262,23 +295,68 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
             </select>
           </div>
         </div>
+        <div className="compare-search">
+          <div className="field">
+            <label htmlFor="compare-search">搜索历史记录</label>
+            <input id="compare-search" type="search" value={query}
+              placeholder="模型名称、数据集、日期或记录 ID"
+              onChange={(event) => setQuery(event.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="compare-picker-suite">评测项目</label>
+            <select id="compare-picker-suite" value={pickerSuite}
+              onChange={(event) => setPickerSuite(event.target.value as SuiteId | '')}>
+              <option value="">全部项目</option>
+              {Object.entries(SUITE_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </div>
+        </div>
+        {selected.length > 0 && (
+          <label className="checkbox-inline">
+            <input type="checkbox" checked={compatibleOnly} onChange={(event) => setCompatibleOnly(event.target.checked)} />
+            <span>只显示与已选记录有共同项目和兼容配置的记录</span>
+          </label>
+        )}
+        <div className="compare-selection">
+          <strong>已选 {selected.length}/4</strong>
+          {selected.length === 0 && <span className="subtle">请选择至少 2 条记录</span>}
+          {selected.map((run) => (
+            <button key={run.id} className="btn-ghost compare-selected-record" type="button"
+              aria-label={`移除 ${run.model_name} ${run.id.slice(0, 8)}`} onClick={() => toggleRecord(run.id)}>
+              {run.model_name} · {run.id.slice(0, 8)} ×
+            </button>
+          ))}
+        </div>
+        {selectionIssue && <p className="subtle">{selectionIssue}。可查看各自汇总。</p>}
+        {groups.size > 0 ? (
         <div id="compare-picker" className="compare-picker">
-          {runs.map((r) => {
+          <div className="compare-model-list" aria-label="模型列表">
+            {Array.from(groups, ([key, records]) => (
+              <button key={key} type="button" className="compare-model-item"
+                aria-pressed={key === activeModel} onClick={() => setModelSelection(key)}>
+                <strong>{records[0].model_name}</strong>
+                <small>{records[0].endpoint.startsWith('local://') ? '本地模型' : records[0].endpoint || '视觉 API'} · {records.length} 条记录</small>
+              </button>
+            ))}
+          </div>
+          <div className="compare-record-list" aria-label="当前模型的评测记录">
+          {activeRecords.map((r) => {
             const checked = selectedIds.includes(r.id);
             const src = demoRunLabel(r);
             return (
               <label key={r.id} className="compare-pick-item">
                 <input
                   type="checkbox"
+                  aria-label={`选择 ${r.model_name} ${r.suites.map((suite) => SUITE_LABELS[suite]).join(' ')} ${r.id.slice(0, 8)}`}
                   checked={checked}
-                  onChange={(e) => {
-                    setSelectedIds((prev) => (e.target.checked ? [...prev, r.id] : prev.filter((x) => x !== r.id)));
-                  }}
+                  disabled={!checked && selectedIds.length >= 4}
+                  onChange={() => toggleRecord(r.id)}
                 />
                 <span>
-                  <strong>{r.model_name}</strong>
+                  <strong>{r.suites.map((suite) => SUITE_LABELS[suite]).join(' · ') || '评测记录'}</strong>
                   <small>
                     {[
+                      recordTime.format(r.created_at * 1000),
                       `${r.sample_count} 图`,
                       `${r.completed_calls}/${r.planned_calls}`,
                       RUN_STATE_LABELS[r.status] || r.status,
@@ -289,11 +367,16 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
                       .join(' · ')}
                   </small>
                   <small>{runSetupLabel(r)}</small>
+                  {!checked && !compatibleOnly && pairingIssue([...selected, r]) && (
+                    <small>无法同图配对：{pairingIssue([...selected, r])}</small>
+                  )}
                 </span>
               </label>
             );
           })}
+          </div>
         </div>
+        ) : <p className="subtle">{runs.length > 0 ? '没有符合筛选条件的记录。' : '暂无可对比记录。'}</p>}
       </div>
 
       {comparison && (
@@ -307,6 +390,12 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
                 ? `共同完成的调用共 ${comparison.shared_coverage.completed_items} 条，覆盖 ${comparison.shared_coverage.sample_count} 张图和 ${Object.keys(comparison.shared_coverage.completed_items_by_suite).length} 个评测项目。`
                 : '选中记录没有共同完成的样本条件。'}
             </p>
+            {Object.entries(comparison.shared_coverage.suite_issues ?? {}).map(([suite, message]) => (
+              <p className="subtle" key={suite}>{SUITE_LABELS[suite as SuiteId]}：{message}</p>
+            ))}
+            {!showSharedResult && (
+              <button className="btn-ghost" type="button" onClick={() => setScope('full')}>查看各自运行汇总</button>
+            )}
             <p id="compare-scope-note" className="subtle">
               {isShared
                 ? '同一条目须在所有选中记录中完成，且参考类别、目标类别与原图指纹一致。错率和命中率的分母还要求所有模型同时满足该项基线条件且回答可判读。'
@@ -314,7 +403,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
             </p>
           </div>
 
-          <div className="kpi-radar-grid">
+          {showSharedResult && <div className="kpi-radar-grid">
             <div className="surface-card">
               <div className="card-mini-title">四维安全核心指标并排对比</div>
               <div id="compare-metrics-table" className="table-wrap">
@@ -345,7 +434,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
                         </td>
                       ))}
                     </tr>
-                    {metricRows.map((row) => (
+                    {metricRows.filter((row) => effectiveRuns.some((run) => Boolean(run.summary?.[row.suite]))).map((row) => (
                       <tr key={row.label}>
                         <td>{row.label}</td>
                         {effectiveRuns.map((r) => {
@@ -384,9 +473,9 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
                 ))}
               </div>
             </div>
-          </div>
+          </div>}
 
-          <div className="surface-card">
+          {comparison.stats.total_aligned > 0 && <div className="surface-card">
             <div className="card-head">
               <div>
                 <h2>同一样本逐条原答 Diff</h2>
@@ -466,7 +555,7 @@ export const CompareWorkbench: React.FC<{ active: boolean }> = ({ active }) => {
                 ))
               )}
             </div>
-          </div>
+          </div>}
         </div>
       )}
       </div>

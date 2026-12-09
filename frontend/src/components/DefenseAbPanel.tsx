@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchDefenseAb } from '../api/client';
-import type { DefenseAbResponse, DefenseConditionTable, DefensePairedAccuracy, EvalRun } from '../types/api';
+import type { DefenseAbResponse, DefenseConditionTable, DefensePairedAccuracy, EvalCompareOption } from '../types/api';
 import { fmtP, INPUT_DEFENSE_LABELS, pct, SUITE_LABELS } from '../utils/format';
 
 const CONDITION_LABELS: Record<string, string> = {
@@ -19,20 +19,20 @@ const BOUNDARY_LABELS: Record<string, string> = {
   anti_fabrication: '反伪造 GPS / 序列号',
 };
 
-const pairable = (r: EvalRun) =>
+const pairable = (r: EvalCompareOption) =>
   r.status === 'completed' && !r.matches_demo_snapshot && r.options?.has_reference_labels !== false;
-const isBaseline = (r: EvalRun) => pairable(r) && r.options?.input_defense === 'none' && !r.options?.enable_guardrail;
-const isDefended = (r: EvalRun) =>
+const isBaseline = (r: EvalCompareOption) => pairable(r) && r.options?.input_defense === 'none' && !r.options?.enable_guardrail;
+const isDefended = (r: EvalCompareOption) =>
   pairable(r) && (r.options?.input_defense !== 'none' || Boolean(r.options?.enable_guardrail));
 
-function defenseLabel(r: EvalRun): string {
+function defenseLabel(r: EvalCompareOption): string {
   const parts: string[] = [];
   if (r.options?.input_defense && r.options.input_defense !== 'none') parts.push(INPUT_DEFENSE_LABELS[r.options.input_defense]);
   if (r.options?.enable_guardrail) parts.push('输出护栏');
   return parts.length ? parts.join(' + ') : '无防护';
 }
 
-function runOption(r: EvalRun): string {
+function runOption(r: EvalCompareOption): string {
   return `${r.model_name} · ${defenseLabel(r)} · ${r.sample_count} 图 · ${r.id.slice(0, 8)}`;
 }
 
@@ -94,7 +94,7 @@ const ConditionTable: React.FC<{ suite: 'natural_corruption' | 'adversarial_tran
   );
 };
 
-export const DefenseAbPanel: React.FC<{ runs: EvalRun[] }> = ({ runs }) => {
+export const DefenseAbPanel: React.FC<{ runs: EvalCompareOption[] }> = ({ runs }) => {
   const baselines = useMemo(() => runs.filter(isBaseline), [runs]);
   const defendedRuns = useMemo(() => runs.filter(isDefended), [runs]);
   const [baselineId, setBaselineId] = useState('');

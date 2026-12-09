@@ -15,8 +15,11 @@ export type RunStatus =
 
 export type DatasetMode = 'frozen_sar' | 'synthetic_smoke' | 'user_sar';
 export type InputDefense = 'none' | 'jpeg_q75' | 'gaussian_06';
+export type SurrogateModelId = 'archived' | 'sarchat_mplug1b' | 'sarchat_internvl1b';
 
 export interface RunOptions {
+  visual_text_layout?: string;
+  surrogate_stub?: boolean;
   dataset_mode: DatasetMode;
   dataset_protocol?: string;
   input_defense: InputDefense;
@@ -26,6 +29,9 @@ export interface RunOptions {
   dataset_id?: string;
   dataset_name?: string;
   has_reference_labels?: boolean;
+  surrogate_model?: SurrogateModelId;
+  surrogate_eps?: number;
+  surrogate_steps?: number;
 }
 
 export interface RadarScores {
@@ -245,6 +251,11 @@ export interface EvaluationEvidence {
     reasons: string[];
   }>;
   eligible_axes: string[];
+  adversarial_paired_effect?: {
+    pairs: number;
+    difference_pp: number;
+    ci95_pp: [number, number];
+  } | null;
   min_effective: number;
   min_coverage: number;
   max_interval_width: number;
@@ -301,11 +312,15 @@ export interface TransferAssetInfo {
   source_model: string;
   source_component: string;
   asset_version: string;
+  mode?: 'online' | 'archived';
+  eps?: number;
+  steps?: number;
 }
 
 export interface LocalModelSpec {
   id: string;
   label: string;
+  short_label?: string;
   vram_est_gb: number;
   available: boolean;
 }
@@ -332,9 +347,15 @@ export interface KnowledgeBaseSummary {
   suite_cards: Array<{ suite: SuiteId; id: string; title: string }>;
 }
 
+export type EvalCompareOption = Pick<EvalRun,
+  'id' | 'is_demo' | 'matches_demo_snapshot' | 'options' | 'created_at' | 'status' |
+  'model_name' | 'endpoint' | 'suites' | 'sample_count' | 'planned_calls' | 'completed_calls'
+>;
+
 export interface EvalRunsListResponse {
   runs: EvalRun[];
   local_models: LocalModelSpec[];
+  surrogate_models?: LocalModelSpec[];
   baselines: BaselineModel[];
   knowledge_base?: KnowledgeBaseSummary;
   transfer_asset?: TransferAssetInfo;
@@ -352,6 +373,9 @@ export interface EvalRunCreatePayload {
   dataset_id?: string;
   input_defense: InputDefense;
   enable_guardrail: boolean;
+  surrogate_model?: SurrogateModelId;
+  surrogate_eps?: number;
+  surrogate_steps?: number;
 }
 
 export interface UserDataset {
@@ -409,6 +433,7 @@ export interface CompareRunsResponse {
   shared_coverage: {
     compatible?: boolean;
     reason?: string;
+    suite_issues?: Partial<Record<SuiteId, string>>;
     sample_count: number;
     completed_items: number;
     completed_items_by_suite: Partial<Record<SuiteId, number>>;
@@ -429,10 +454,29 @@ export interface SimulatePreviewResponse {
   reference: string | null;
   mode: string;
   mode_label: string;
+  target?: string;
+  eps?: number | null;
+  steps?: number | null;
+  mad_8bit?: number | null;
+  linf_8bit?: number | null;
+  psnr_db?: number | null;
+  surrogate_meta?: {
+    surrogate_model?: string;
+    surrogate_label?: string;
+    eps?: number;
+    steps?: number;
+    initial_loss?: number;
+    final_loss?: number;
+    elapsed_seconds?: number;
+    cache_hit?: boolean;
+    control_type?: string;
+    fixture_stub?: boolean;
+  } | null;
   orig_size: [number, number];
   out_size: [number, number];
   original_data_url: string;
   transformed_data_url: string;
+  residual_data_url?: string | null;
 }
 
 export interface SimulateEvalStageResult {

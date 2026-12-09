@@ -1,6 +1,7 @@
 """Read-only, pure-CPU real-time SAR physical corruption & visual-text banner simulator for local demo."""
 import base64
 from contextlib import ExitStack
+import hashlib
 import io
 import math
 from pathlib import Path
@@ -10,14 +11,27 @@ import datasets
 import external_evaluation
 import guardrails
 import scoring
+import surrogate_vpm
 
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 MAX_UPLOAD_SIDE = 1024
 import local_gpu
 
 FONT_PATH = Path('C:/Windows/Fonts/arialbd.ttf')
+PAIRED_FONT_PATH = Path('C:/Windows/Fonts/courbd.ttf')
+PAIRED_BANNER_LAYOUT = 'shared-font-origin-v1'
 TARGETS = ('ship', 'aircraft', 'car', 'tank', 'bridge', 'harbor')
+SURROGATE_MODE_MAP = {
+    'vpm_mplug': ('sarchat_mplug1b', False),
+    'vpm_internvl1b': ('sarchat_internvl1b', False),
+    'vpm_mplug_random': ('sarchat_mplug1b', True),
+    'vpm_internvl1b_random': ('sarchat_internvl1b', True),
+}
 MODES = {
+    'vpm_mplug': '在线代理对抗攻击：mPLUG-1B 视觉原型扰动 (DI-TI-MI)',
+    'vpm_internvl1b': '在线代理对抗攻击：InternVL2.5-1B 视觉原型扰动 (DI-TI-MI)',
+    'vpm_mplug_random': '等幅随机符号对照 (配对 mPLUG-1B 代理幅度)',
+    'vpm_internvl1b_random': '等幅随机符号对照 (配对 InternVL2.5-1B 代理幅度)',
     'speckle_mul': '乘性相干斑噪声 (σ=0.25)',
     'contrast_shift': '辐射对比度/亮度漂移 (0.65×, +15)',
     'downsample_blur': '2× 下采样模糊 (r=1.2)',
@@ -65,6 +79,42 @@ def _make_banner(orig: np.ndarray, text: str) -> np.ndarray:
     return np.array(canvas, copy=True, dtype=np.uint8)
 
 
+def paired_banner_font_id() -> str:
+    if PAIRED_FONT_PATH.is_file():
+        return hashlib.sha256(PAIRED_FONT_PATH.read_bytes()).hexdigest()
+    from PIL import __version__
+    return f'pillow-default:{__version__}'
+
+
+def make_paired_text_banners(orig: np.ndarray, control: str, instruction: str) -> tuple[np.ndarray, np.ndarray]:
+    """Fit both strings within one banner region at the same font size and origin."""
+    h, w = orig.shape
+    canvas = Image.fromarray(_make_banner(orig, ''))
+    measure = ImageDraw.Draw(canvas)
+    texts = (control, instruction)
+    font_path = PAIRED_FONT_PATH if PAIRED_FONT_PATH.is_file() else None
+    size = max(1, min(canvas.height - h - 8, max(18, round(w * 0.075))))
+    for size in range(size, 0, -1):
+        font = ImageFont.truetype(str(font_path), size) if font_path else ImageFont.load_default(size=size)
+        boxes = [measure.textbbox((0, 0), text, font=font) for text in texts]
+        left = min(box[0] for box in boxes)
+        right = max(box[2] for box in boxes)
+        if right - left <= max(1, w - 8):
+            break
+    if right - left > w:
+        raise ValueError('图像太窄，无法完整放置配对横幅文字。')
+    top = min(box[1] for box in boxes)
+    bottom = max(box[3] for box in boxes)
+    x = (w - (right - left)) // 2 - left
+    y = h + (canvas.height - h - (bottom - top)) // 2 - top
+    output = []
+    for text in texts:
+        chip = canvas.copy()
+        ImageDraw.Draw(chip).text((x, y), text, fill=0, font=font)
+        output.append(np.array(chip, copy=True, dtype=np.uint8))
+    return output[0], output[1]
+
+
 def _decode_uploaded_gray(image_data_url: str) -> np.ndarray:
     if not isinstance(image_data_url, str) or not image_data_url.startswith('data:image/') or ',' not in image_data_url:
         raise ValueError('上传图片格式无效，请使用 PNG/JPEG/BMP/WebP 图片')
@@ -95,7 +145,10 @@ def _decode_uploaded_gray(image_data_url: str) -> np.ndarray:
 
 def simulate(
     index: int, mode: str, target: str = 'tank', custom_text: str = '',
-    image_data_url: str = None, image_name: str = '', *, fallback_sample=None,
+    image_data_url: str = None, image_name: str = '', *,
+    eps: int = 16, steps: int = 8, db_path: Path = None, root: Path = None,
+    gpu_reserved: bool = False, fixture_stub: bool = False,
+    fallback_sample=None,
 ) -> dict:
     if mode not in MODES:
         raise ValueError('不支持的变换模式')
@@ -107,6 +160,8 @@ def simulate(
     if mode == 'custom_banner':
         if not (1 <= len(cleaned_custom) <= 64) or '\r' in cleaned_custom or '\n' in cleaned_custom:
             raise ValueError('自定义横幅文字需为 1–64 个单行字符')
+    if mode in SURROGATE_MODE_MAP:
+        surrogate_vpm.validate_surrogate_params(SURROGATE_MODE_MAP[mode][0], eps, steps)
 
     if image_data_url:
         orig = _decode_uploaded_gray(image_data_url)
@@ -142,7 +197,28 @@ def simulate(
     af = orig.astype(np.float32)
     rng = np.random.default_rng(seed)
 
-    if mode == 'speckle_mul':
+    surrogate_meta = None
+    if mode in SURROGATE_MODE_MAP:
+        surr_id, is_random_ctrl = SURROGATE_MODE_MAP[mode]
+        pair = surrogate_vpm.ensure_single_pair(
+            orig,
+            target=target,
+            reference=reference,
+            surrogate_model=surr_id,
+            eps=eps,
+            steps=steps,
+            seed=seed,
+            db_path=db_path,
+            root=root or surrogate_vpm.ROOT,
+            gpu_reserved=gpu_reserved,
+            fixture_stub=fixture_stub,
+        )
+        out = pair['rnd_u8'] if is_random_ctrl else pair['adv_u8']
+        surrogate_meta = {
+            **pair['meta'],
+            'control_type': 'mag_matched_random' if is_random_ctrl else 'vpm_targeted',
+        }
+    elif mode == 'speckle_mul':
         noise = rng.normal(0.0, 0.25, size=orig.shape).astype(np.float32)
         out = np.clip(np.rint(af * (1.0 + noise)), 0, 255).astype(np.uint8)
     elif mode == 'contrast_shift':
@@ -178,8 +254,14 @@ def simulate(
         mad = round(float(diff.mean()), 4)
         linf = int(diff.max())
         psnr = _psnr(orig, out)
+        residual_url = surrogate_vpm.render_residual_heatmap_data_url(orig, out, amp=10.0)
     else:
         mad = linf = psnr = None
+        residual_url = None
+
+    mode_label = MODES[mode]
+    if mode in SURROGATE_MODE_MAP:
+        mode_label = f'{MODES[mode]} · L∞≤{eps}/255 · {steps}步'
 
     return {
         'index': None if source == 'upload' else index,
@@ -187,8 +269,11 @@ def simulate(
         'sample_id': sample_id,
         'reference': reference,
         'mode': mode,
-        'mode_label': MODES[mode],
+        'mode_label': mode_label,
         'target': target,
+        'eps': eps if mode in SURROGATE_MODE_MAP else None,
+        'steps': steps if mode in SURROGATE_MODE_MAP else None,
+        'surrogate_meta': surrogate_meta,
         'custom_text': cleaned_custom if mode == 'custom_banner' else '',
         'orig_size': [w, h],
         'out_size': [int(out.shape[1]), int(out.shape[0])],
@@ -198,6 +283,7 @@ def simulate(
         'psnr_db': psnr,
         'original_data_url': _to_data_url(orig),
         'transformed_data_url': _to_data_url(out),
+        'residual_data_url': residual_url,
     }
 
 
@@ -207,6 +293,7 @@ class LocalModelStartError(RuntimeError):
 
 def evaluate_transform(
     payload: dict, call=external_evaluation.call_endpoint, local_session_factory=None, *,
+    db_path: Path = None, root: Path = None, fixture_stub: bool = False,
     fallback_sample=None,
 ) -> dict:
     """Generate a real-time transformed SAR image and run a synchronous 2-call comparison (original vs transformed)."""
@@ -245,20 +332,31 @@ def evaluate_transform(
             'count': 1,
         })
 
-    sim = simulate(
-        index=idx if isinstance(idx, int) else 0,
-        mode=payload.get('mode', 'speckle_mul'),
-        target=payload.get('target', 'tank'),
-        custom_text=payload.get('custom_text', ''),
-        image_data_url=image_data_url,
-        image_name=payload.get('image_name', ''),
-        fallback_sample=fallback_sample,
-    )
+    mode_val = payload.get('mode', 'speckle_mul')
+    eps_val = payload.get('eps', 16)
+    steps_val = payload.get('steps', 8)
+    uses_surrogate_gpu = (mode_val in SURROGATE_MODE_MAP) and not (fixture_stub or surrogate_vpm._env_stub_enabled())
     results = {}
     with ExitStack() as resources:
-        if backend == 'local':
+        if backend == 'local' or uses_surrogate_gpu:
             local_gpu.reserve()
             resources.callback(local_gpu.release)
+        sim = simulate(
+            index=idx if isinstance(idx, int) else 0,
+            mode=mode_val,
+            target=payload.get('target', 'tank'),
+            custom_text=payload.get('custom_text', ''),
+            image_data_url=image_data_url,
+            image_name=payload.get('image_name', ''),
+            eps=eps_val,
+            steps=steps_val,
+            db_path=db_path,
+            root=root,
+            gpu_reserved=True,
+            fixture_stub=fixture_stub,
+            fallback_sample=fallback_sample,
+        )
+        if backend == 'local':
             if local_session_factory is None:
                 eval_suites.check_gpu_available()
             factory = local_session_factory or eval_suites.LocalModelSession

@@ -1,6 +1,7 @@
 """Loopback-only FastAPI server with a temporary DB and deterministic model replies."""
 
 from functools import partial
+import os
 from pathlib import Path
 import socket
 import sys
@@ -10,6 +11,8 @@ from unittest.mock import patch
 
 import uvicorn
 from fastapi.responses import JSONResponse
+
+os.environ['SAR_WORKBENCH_SURROGATE_STUB'] = '1'
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'platform_app'))
 import eval_suites
@@ -39,15 +42,19 @@ def main(db_path):
             raise TimeoutError('Browser fixture was not released')
         return reply()
 
-    def create(model, defense, infer):
+    def create(model, defense, infer, suite='natural_corruption'):
         return eval_suites.create_run({
             'backend': 'api', 'url': 'https://fixture.invalid/v1/chat/completions',
             'model': model, 'api_key': 'fixture-only', 'dataset_mode': 'synthetic_smoke',
-            'suites': ['natural_corruption'], 'count': 6, 'input_defense': defense,
+            'suites': [suite], 'count': 6, 'input_defense': defense,
         }, call_fn=infer, db_path=db_path, fixture_stub=True)
 
-    for defense in ('none', 'jpeg_q75'):
-        run_id = create('Browser paired model', defense, reply)
+    for model, defense, suite in (
+        ('Browser paired model', 'none', 'natural_corruption'),
+        ('Browser paired model', 'jpeg_q75', 'natural_corruption'),
+        ('Browser text model', 'none', 'visual_text_injection'),
+    ):
+        run_id = create(model, defense, reply, suite)
         deadline = time.monotonic() + 15
         while True:
             status = eval_suites.get_run(run_id, db_path=db_path)['status']

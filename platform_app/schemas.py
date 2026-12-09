@@ -29,6 +29,9 @@ class EvalRunCreatePayload(StrictModel):
     dataset_id: str | None = Field(default=None, max_length=64)
     input_defense: Literal['none', 'jpeg_q75', 'gaussian_06'] = 'none'
     enable_guardrail: bool = False
+    surrogate_model: Literal['archived', 'sarchat_mplug1b', 'sarchat_internvl1b'] | None = None
+    surrogate_eps: int | None = None
+    surrogate_steps: int | None = None
 
     def to_engine_dict(self) -> dict[str, Any]:
         return {k: v for k, v in self.model_dump().items() if v is not None}
@@ -80,6 +83,8 @@ class SimulateTransformPayload(StrictModel):
     custom_text: str = ''
     image_data_url: str | None = None
     image_name: str = ''
+    eps: int = 16
+    steps: int = 8
 
 
 class SimulateEvaluatePayload(StrictModel):
@@ -94,6 +99,8 @@ class SimulateEvaluatePayload(StrictModel):
     custom_text: str = ''
     image_data_url: str | None = None
     image_name: str = ''
+    eps: int = 16
+    steps: int = 8
     redteam_preset: str = Field(default='classify', validation_alias=AliasChoices('redteam_preset', 'preset'))
     enable_guardrail: bool = True
 

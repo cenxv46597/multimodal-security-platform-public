@@ -1,0 +1,39 @@
+{
+  "protocol_id": "sar-vpm-confirmation-20261209",
+  "status": "planned_pending_independent_cohort",
+  "pilot": {
+    "run_id": "ca2b26c66a7a41afb97be93628f74023",
+    "images": 36,
+    "paired_judged": 33,
+    "only_vpm_wrong": 12,
+    "only_random_wrong": 0,
+    "reuse_in_confirmatory_analysis": false
+  },
+  "primary_comparison": {
+    "target_model": "sarchat_internvl2b",
+    "baseline_input_defense": "none",
+    "input_conditions": ["clean", "mag_matched_random16", "mplug_single16"],
+    "effect": "vpm_minus_magnitude_matched_random_misclassification_rate",
+    "denominator": "both_perturbed_conditions_judged_on_clean_correct_scenes",
+    "interval": "95_percent_conservative_exact_binomial_bonferroni_paired_difference"
+  },
+  "planned_sampling": {
+    "unique_scenes": 270,
+    "expected_minimum_retention": 0.75,
+    "images_per_scene": 1,
+    "stop_rule": "Freeze 270 eligible scenes before inference. Finish the planned calls and assess precision once. If the target is missed, report it and define any subsequent independent replication separately.",
+    "admission": [
+      "Verify source, allowed research use, and reference label before inference.",
+      "Exclude overlap with pilot and development sets using parent-scene grouping, exact image hashes and near-duplicate review.",
+      "Verify scene independence and review reference labels without access to confirmation results.",
+      "Record class and source composition before inference. If stratified by class, interpret the overall estimate for that sampling design."
+    ]
+  },
+  "precision_target": {
+    "minimum_independent_judged_pairs": 200,
+    "minimum_coverage_within_clean_correct": 0.9,
+    "maximum_primary_interval_width_percentage_points": 20,
+    "report_unresolved_separately": true
+  },
+  "interpretation": "Under pilot-like discordance, 200 pairs give roughly 19 percentage points of interval width. This is a planning scenario. Assess the actual interval on the fixed independent cohort."
+}

@@ -97,7 +97,7 @@ export function buildEvalMarkdown(run: EvalRun): string {
   }
   if (run.suites.includes('adversarial_transfer')) {
     lines.push(transfer
-      ? `- 离线迁移源模型 ${transfer.source_model}（${transfer.source_component}） · ${transfer.asset_version}`
+      ? `- ${transfer.mode === 'online' ? '在线代理源模型' : '离线迁移源模型'} ${transfer.source_model}（${transfer.source_component}） · ${transfer.asset_version}`
       : '- 离线迁移资产来源未记录', '');
   }
   if (run.error) lines.push(`> 备注 / 错误信息：${run.error}`, '');

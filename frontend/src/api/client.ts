@@ -1,6 +1,7 @@
 import type {
   CompareRunsResponse,
   DefenseAbResponse,
+  EvalCompareOption,
   EvalHistoryPage,
   EvalRun,
   EvalRunCreatePayload,
@@ -30,6 +31,11 @@ export async function getHealth(): Promise<HealthInfo> {
 export async function fetchEvalRuns(limit = 30): Promise<EvalRunsListResponse> {
   const resp = await fetch(`/api/eval-runs?limit=${limit}`);
   return parseJsonOrThrow<EvalRunsListResponse>(resp, '读取评测记录失败');
+}
+
+export async function fetchEvalCompareOptions(): Promise<EvalCompareOption[]> {
+  const resp = await fetch('/api/eval-runs/compare-options');
+  return (await parseJsonOrThrow<{ runs: EvalCompareOption[] }>(resp, '读取可对比记录失败')).runs;
 }
 
 export async function fetchEvalHistory(params: URLSearchParams, signal: AbortSignal): Promise<EvalHistoryPage> {
@@ -252,6 +258,8 @@ export async function previewSimulation(payload: {
   mode: string;
   target: string;
   custom_text: string;
+  eps?: number;
+  steps?: number;
   image_data_url?: string | null;
   image_name?: string;
 }): Promise<SimulatePreviewResponse> {
@@ -268,6 +276,8 @@ export async function previewSimulation(payload: {
     mode: payload.mode,
     target: payload.target,
     custom_text: payload.custom_text,
+    ...(payload.eps !== undefined ? { eps: String(payload.eps) } : {}),
+    ...(payload.steps !== undefined ? { steps: String(payload.steps) } : {}),
   });
   const resp = await fetch(`/api/simulate-transform?${qs}`);
   return parseJsonOrThrow<SimulatePreviewResponse>(resp, '图像变换生成失败');
