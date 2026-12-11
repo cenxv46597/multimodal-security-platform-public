@@ -23,6 +23,9 @@ jobs:
       - run: npm ci --prefix frontend
       - run: npm run build --prefix frontend
       - run: python -m unittest discover -s tests -p 'test_platform_fullstack_fastapi.py' -v
+      - run: python -m unittest discover -s tests -p 'test_platform_api_scheduler.py' -v
+      - run: python -m unittest discover -s tests -p 'test_platform_llm_judge.py' -v
+      - run: python -m unittest discover -s tests -p 'test_platform_event_bus_and_docker.py' -v
       - run: python -m unittest discover -s tests -p 'test_platform_defense_ab.py' -v
       - run: python -m unittest discover -s tests -p 'test_platform_refusal_regression.py' -v
       - run: python -m platform_app smoke --db .work/ci-smoke/smoke.sqlite3 --output-dir .work/ci-smoke

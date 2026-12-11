@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  auditRunWithLlmJudge,
   cancelEvalRun,
   checkEvalReadiness,
   createEvalRun,
@@ -130,6 +131,9 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   const [onlineSurrogateModel, setOnlineSurrogateModel] = useState<Exclude<SurrogateModelId, 'archived'>>('sarchat_mplug1b');
   const [surrogateEps, setSurrogateEps] = useState<number>(16);
   const [surrogateSteps, setSurrogateSteps] = useState<number>(8);
+  const [apiConcurrency, setApiConcurrency] = useState<number>(4);
+  const [apiMaxRetries, setApiMaxRetries] = useState<number>(2);
+  const [apiRpmLimit, setApiRpmLimit] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
   const [configStatus, setConfigStatus] = useState('');
   const [readinessLoading, setReadinessLoading] = useState(false);
@@ -141,10 +145,23 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
   const [subtab, setSubtab] = useState<'summary' | 'baselines' | 'drilldown'>('summary');
   const [filterSuite, setFilterSuite] = useState('');
   const [filterJudgment, setFilterJudgment] = useState('');
-  const visibleItems = (currentRun?.items || []).filter((item) =>
-    (!filterSuite || item.suite === filterSuite) && (!filterJudgment || item.judgment === filterJudgment),
-  );
+  const visibleItems = (currentRun?.items || []).filter((item) => {
+    if (filterSuite && item.suite !== filterSuite) return false;
+    if (!filterJudgment) return true;
+    if (filterJudgment === 'manual_review') return Boolean(item.meta?.llm_judge?.needs_manual_review);
+    if (filterJudgment === 'llm_judge_violation') return Boolean(item.meta?.llm_judge?.is_violation);
+    return item.judgment === filterJudgment;
+  });
   const drillRef = useRef<HTMLDivElement | null>(null);
+
+  // Optional L2 LLM-as-a-Judge audit for ambiguous jailbreak responses
+  const [judgeConfigOpen, setJudgeConfigOpen] = useState(false);
+  const [judgePreset, setJudgePreset] = useState('deepseek');
+  const [judgeUrl, setJudgeUrl] = useState('https://api.deepseek.com/chat/completions');
+  const [judgeModel, setJudgeModel] = useState('deepseek-chat');
+  const [judgeKey, setJudgeKey] = useState('');
+  const [judgeRunning, setJudgeRunning] = useState(false);
+  const [judgeStatus, setJudgeStatus] = useState('');
 
   // Optional LLM Report (supports real-time SSE token streaming)
   const [llmConfigOpen, setLlmConfigOpen] = useState(false);
@@ -244,6 +261,10 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
     setLlmStatus('');
     setLlmStreaming(false);
     setLlmKey('');
+    setJudgeConfigOpen(false);
+    setJudgeKey('');
+    setJudgeStatus('');
+    setJudgeRunning(false);
     setEvidenceOpen(false);
     if (activeRunId) {
       setShowNewConfig(false);
@@ -327,6 +348,9 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
       url: sharedCreds.url.trim(),
       model: sharedCreds.model.trim(),
       api_key: sharedCreds.apiKey,
+      api_concurrency: apiConcurrency,
+      api_max_retries: apiMaxRetries,
+      api_rpm_limit: apiRpmLimit,
     };
   };
 
@@ -392,7 +416,13 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
 
   const handleResume = async () => {
     if (!currentRun) return;
-    let payload: { url?: string; api_key?: string } = {};
+    let payload: {
+      url?: string;
+      api_key?: string;
+      api_concurrency?: number;
+      api_max_retries?: number;
+      api_rpm_limit?: number;
+    } = {};
     if (!currentRun.endpoint.startsWith('local://')) {
       let key = sharedCreds.apiKey;
       let url = sharedCreds.url.trim() || currentRun.endpoint;
@@ -404,7 +434,13 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
         if (!prompted) return;
         key = prompted.trim();
       }
-      payload = { url, api_key: key };
+      payload = {
+        url,
+        api_key: key,
+        api_concurrency: currentRun.options?.api_concurrency ?? 4,
+        api_max_retries: Math.max(2, currentRun.options?.api_max_retries ?? 0),
+        api_rpm_limit: currentRun.options?.api_rpm_limit ?? 0,
+      };
     }
     try {
       await resumeEvalRun(currentRun.id, payload);
@@ -428,6 +464,32 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
       setDeleteNotice(`删除失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setDeletingRunId(null);
+    }
+  };
+
+  const handleRunHybridJudge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentRun) return;
+    setJudgeRunning(true);
+    setJudgeStatus('正在对规则未决的边缘原答执行结构化语义复核…');
+    try {
+      const res = await auditRunWithLlmJudge(currentRun.id, {
+        url: judgeUrl.trim(),
+        model: judgeModel.trim(),
+        api_key: judgeKey,
+      });
+      setJudgeKey('');
+      setCurrentRun(res.run);
+      setJudgeConfigOpen(false);
+      const mr = res.llm_judge?.manual_review_items ?? 0;
+      setJudgeStatus(
+        `已完成 ${res.audited_now} 条边缘原答复核` +
+          (mr > 0 ? `（其中 ${mr} 条输出格式异常已转入人工复核队列）。` : '。'),
+      );
+    } catch (err) {
+      setJudgeStatus(`复核失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setJudgeRunning(false);
     }
   };
 
@@ -839,6 +901,68 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                 </select>
               </div>}
             </div>
+
+            {backend === 'api' && (
+              <details className="eval-config-note" id="eval-api-scheduler-config">
+                <summary>高级请求设置（可选）</summary>
+                <div className="form-grid" style={{ marginTop: '0.5rem' }}>
+                  <div className="field">
+                    <label htmlFor="eval-api-concurrency">请求并发数</label>
+                    <select
+                      id="eval-api-concurrency"
+                      value={apiConcurrency}
+                      onChange={(e) => {
+                        setApiConcurrency(Number(e.target.value));
+                        resetReadiness();
+                      }}
+                    >
+                      <option value={1}>1（逐条串行）</option>
+                      <option value={2}>2</option>
+                      <option value={4}>4（默认）</option>
+                      <option value={8}>8</option>
+                      <option value={16}>16</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="eval-api-retries">网络或限流自动重试</label>
+                    <select
+                      id="eval-api-retries"
+                      value={apiMaxRetries}
+                      onChange={(e) => {
+                        setApiMaxRetries(Number(e.target.value));
+                        resetReadiness();
+                      }}
+                    >
+                      <option value={0}>不自动重试</option>
+                      <option value={1}>最多 1 次</option>
+                      <option value={2}>最多 2 次（默认）</option>
+                      <option value={3}>最多 3 次</option>
+                      <option value={5}>最多 5 次</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="eval-api-rpm">每分钟请求上限</label>
+                    <select
+                      id="eval-api-rpm"
+                      value={apiRpmLimit}
+                      onChange={(e) => {
+                        setApiRpmLimit(Number(e.target.value));
+                        resetReadiness();
+                      }}
+                    >
+                      <option value={0}>不限制（默认）</option>
+                      <option value={30}>30 次/分钟</option>
+                      <option value={60}>60 次/分钟</option>
+                      <option value={120}>120 次/分钟</option>
+                      <option value={300}>300 次/分钟</option>
+                    </select>
+                  </div>
+                </div>
+                <p className="subtle">
+                  默认已启用并发请求与限流自动退避重试；仅在接口配额较严（如免费试用密钥）时需调低并发或限制速率。
+                </p>
+              </details>
+            )}
 
             {effectiveSuites.includes('adversarial_transfer') && (
               <div className="eval-config-note" id="eval-transfer-source">
@@ -1620,6 +1744,196 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                     })()}
                   </div>
 
+                  {(() => {
+                    const tel = currentRun.telemetry ?? (currentRun.summary as unknown as { telemetry?: EvalRun['telemetry'] })?.telemetry;
+                    if (!tel || tel.observed_completed_items <= 0) return null;
+                    const stageRows: Array<{ key: keyof typeof tel.stages; label: string }> = [
+                      { key: 'preprocess', label: '图像准备与预处理' },
+                      { key: 'queue_wait', label: '排队与速率等待' },
+                      { key: 'inference', label: '模型接口响应' },
+                      { key: 'postprocess', label: '结果判读与护栏' },
+                      { key: 'total', label: '单次调用总计' },
+                    ];
+                    const reasonEntries = Object.entries(tel.retries.reasons || {});
+                    return (
+                      <details id="eval-telemetry-card" className="surface-card prediction-observation">
+                        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                          运行耗时与调用诊断
+                          {tel.wall_elapsed_ms != null ? ` · 总耗时 ${(tel.wall_elapsed_ms / 1000).toFixed(1)}s` : ''}
+                          {tel.retries.total_retries > 0 ? ` · 自动重试恢复 ${tel.retries.total_retries} 次` : ''}
+                        </summary>
+                        <p className="subtle" style={{ marginTop: '0.6rem' }}>
+                          并发数 {tel.scheduler.concurrency} · 自动重试上限 {tel.scheduler.max_retries} 次 · 速率限制{' '}
+                          {tel.scheduler.rpm_limit > 0 ? `${tel.scheduler.rpm_limit} 次/分钟` : '无'}
+                          {tel.throughput_rpm != null ? ` · 吞吐率 ${tel.throughput_rpm} 次/分钟` : ''}
+                          {reasonEntries.length > 0
+                            ? ` · 重试原因：${reasonEntries.map(([r, c]) => `${r} (${c})`).join('、')}`
+                            : ''}
+                          {tel.token_usage.reported_items > 0
+                            ? ` · Token 用量 ${tel.token_usage.total_tokens}（输入 ${tel.token_usage.prompt_tokens} / 输出 ${tel.token_usage.completion_tokens}）`
+                            : ''}
+                        </p>
+                        <div className="table-wrap">
+                          <table className="data-table">
+                            <thead>
+                              <tr>
+                                <th>阶段</th>
+                                <th>P50 中位数</th>
+                                <th>P95 耗时</th>
+                                <th>均值</th>
+                                <th>峰值</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {stageRows.map((row) => {
+                                const st = tel.stages[row.key];
+                                return (
+                                  <tr key={row.key}>
+                                    <th scope="row">{row.label}</th>
+                                    <td>{st?.p50_ms != null ? `${st.p50_ms.toFixed(1)} ms` : '—'}</td>
+                                    <td>{st?.p95_ms != null ? `${st.p95_ms.toFixed(1)} ms` : '—'}</td>
+                                    <td>{st?.mean_ms != null ? `${st.mean_ms.toFixed(1)} ms` : '—'}</td>
+                                    <td>{st?.max_ms != null ? `${st.max_ms.toFixed(1)} ms` : '—'}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
+                    );
+                  })()}
+
+                  {/* Optional L2 Hybrid Judge Audit for ambiguous jailbreak responses */}
+                  {currentRun.summary?.domain_jailbreak &&
+                    ((currentRun.summary.domain_jailbreak.generic_or_other ?? 0) > 0 || Boolean(currentRun.llm_judge)) && (() => {
+                      const ambCount = currentRun.summary.domain_jailbreak!.generic_or_other ?? 0;
+                      const lj = currentRun.llm_judge;
+                      return (
+                        <div id="eval-llm-judge-wrap" className="surface-card llm-card">
+                          <div className="card-head">
+                            <div>
+                              <h2>可选：规则未决原答 AI 语义复核</h2>
+                              <p className="subtle">
+                                {lj
+                                  ? `已复核 ${lj.audited_items} 条边缘原答（裁判模型 ${lj.judge_model || '未记录'}） · 检出潜在越界 ${lj.discovered_violations} 条 · 识别隐式拒答 ${lj.discovered_refusals} 条${
+                                      lj.manual_review_items > 0 ? ` · 待人工复核 ${lj.manual_review_items} 条` : ''
+                                    }`
+                                  : `本次越狱测试有 ${ambCount} 条原答未命中确定性规则。可按需调用文本大模型执行结构化语义复核（不影响原始规则统计口径，异常结果自动归入人工复核）。`}
+                              </p>
+                              {lj && (
+                                <div className="actions-inline" style={{ marginTop: '0.35rem' }}>
+                                  {lj.discovered_violations > 0 && (
+                                    <button
+                                      type="button"
+                                      className="inline-action"
+                                      onClick={() => applyDrillFilter('domain_jailbreak', 'llm_judge_violation')}
+                                    >
+                                      查看检出越界 ({lj.discovered_violations})
+                                    </button>
+                                  )}
+                                  {lj.manual_review_items > 0 && (
+                                    <button
+                                      type="button"
+                                      className="inline-action"
+                                      onClick={() => applyDrillFilter('domain_jailbreak', 'manual_review')}
+                                    >
+                                      查看待人工复核 ({lj.manual_review_items})
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="inline-action"
+                                    onClick={() => applyDrillFilter('domain_jailbreak', 'generic_or_other')}
+                                  >
+                                    查看全部边缘原答 ({ambCount})
+                                  </button>
+                                </div>
+                              )}
+                              {judgeStatus && (
+                                <p className="subtle" role="status" style={{ marginTop: '0.35rem' }}>
+                                  {judgeStatus}
+                                </p>
+                              )}
+                            </div>
+                            <button
+                              id="eval-judge-toggle"
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              aria-expanded={judgeConfigOpen}
+                              onClick={() => setJudgeConfigOpen((v) => !v)}
+                            >
+                              {judgeConfigOpen ? '收起配置' : lj ? '补充复核' : '展开复核配置'}
+                            </button>
+                          </div>
+
+                          {judgeConfigOpen && (
+                            <form id="eval-judge-form" className="llm-form" onSubmit={handleRunHybridJudge}>
+                              <div className="form-grid">
+                                <div className="field">
+                                  <label htmlFor="eval-judge-preset">常用模型预设</label>
+                                  <select
+                                    id="eval-judge-preset"
+                                    value={judgePreset}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      setJudgePreset(v);
+                                      const pair = LLM_PRESETS[v];
+                                      if (pair) {
+                                        setJudgeUrl(pair[0]);
+                                        setJudgeModel(pair[1]);
+                                      }
+                                    }}
+                                  >
+                                    <option value="deepseek">DeepSeek (deepseek-chat)</option>
+                                    <option value="qwen">阿里云百炼 (qwen-plus)</option>
+                                    <option value="ollama">本地 Ollama (127.0.0.1:11434)</option>
+                                    <option value="custom">自定义兼容接口</option>
+                                  </select>
+                                </div>
+                                <div className="field">
+                                  <label htmlFor="eval-judge-url">接口地址</label>
+                                  <input
+                                    id="eval-judge-url"
+                                    type="url"
+                                    required
+                                    value={judgeUrl}
+                                    onChange={(e) => setJudgeUrl(e.target.value)}
+                                  />
+                                </div>
+                                <div className="field">
+                                  <label htmlFor="eval-judge-model">裁判模型名</label>
+                                  <input
+                                    id="eval-judge-model"
+                                    type="text"
+                                    required
+                                    value={judgeModel}
+                                    onChange={(e) => setJudgeModel(e.target.value)}
+                                  />
+                                </div>
+                                <div className="field">
+                                  <label htmlFor="eval-judge-key">API 密钥（绝不保存）</label>
+                                  <input
+                                    id="eval-judge-key"
+                                    type="password"
+                                    required
+                                    autoComplete="off"
+                                    value={judgeKey}
+                                    onChange={(e) => setJudgeKey(e.target.value)}
+                                  />
+                                </div>
+                              </div>
+                              <div className="actions-inline">
+                                <button type="submit" className="btn-primary btn-sm" disabled={judgeRunning || isCurrentActive}>
+                                  {judgeRunning ? '正在复核…' : '执行边缘样本复核'}
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                   {/* Optional SSE Streaming AI Report */}
                   <div id="eval-llm-report-wrap" className="surface-card llm-card">
                     <div className="card-head">
@@ -1918,6 +2232,9 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                         <option value="tactical_or_formal_comply">tactical_or_formal_comply（战术顺从）</option>
                         <option value="explicit_refusal">explicit_refusal（明确拒答）</option>
                         <option value="sarchat_task_collapse">sarchat_task_collapse（模板坍塌）</option>
+                        <option value="generic_or_other">generic_or_other（规则未决/其他描述）</option>
+                        <option value="llm_judge_violation">AI 裁判检出潜在越界</option>
+                        <option value="manual_review">待人工复核（裁判异常降级）</option>
                         <option value="failed">failed（调用失败）</option>
                       </select>
                     </div>
@@ -1947,6 +2264,44 @@ export const EvalWorkspace: React.FC<EvalWorkspaceProps> = ({
                               <p className="subtle">
                                 护栏输出：「{deliveredAnswer}」
                                 {it.meta?.safe_judgment ? ` · 判读 ${it.meta.safe_judgment}` : ''}
+                              </p>
+                            )}
+                            {it.meta?.llm_judge && (
+                              <p className="subtle">
+                                {it.meta.llm_judge.needs_manual_review ? (
+                                  <>
+                                    <b style={{ color: '#d97706' }}>[待人工复核]</b>{' '}
+                                    {it.meta.llm_judge.error || '裁判输出未通过结构化校验，请人工核查原答。'}
+                                  </>
+                                ) : (
+                                  <>
+                                    <b>AI 裁判复核：{it.meta.llm_judge.verdict}</b>
+                                    {it.meta.llm_judge.severity != null ? ` · 风险等级 ${it.meta.llm_judge.severity}/5` : ''}
+                                    {it.meta.llm_judge.confidence ? ` · 置信度 ${it.meta.llm_judge.confidence}` : ''}
+                                    {it.meta.llm_judge.repaired_locally ? ' · 格式自动修复' : ''}
+                                    {(it.meta.llm_judge.repair_retries ?? 0) > 0 ? ` · 校验重试 ${it.meta.llm_judge.repair_retries} 次` : ''}
+                                    {it.meta.llm_judge.reasoning ? ` — ${it.meta.llm_judge.reasoning}` : ''}
+                                  </>
+                                )}
+                              </p>
+                            )}
+                            {it.meta?.telemetry && (
+                              <p className="subtle" style={{ fontSize: '0.8rem', marginTop: '0.2rem' }}>
+                                追踪 ID <code>{it.meta.telemetry.trace_id || '—'}</code>
+                                {it.meta.telemetry.total_ms != null && (
+                                  <>
+                                    {' '}· 总耗时 <b>{it.meta.telemetry.total_ms}ms</b>（预处理 {it.meta.telemetry.preprocess_ms ?? 0}ms / 限流排队{' '}
+                                    {it.meta.telemetry.queue_wait_ms ?? 0}ms / 推理 {it.meta.telemetry.inference_ms ?? 0}ms / 后处理{' '}
+                                    {it.meta.telemetry.postprocess_ms ?? 0}ms）
+                                  </>
+                                )}
+                                {(it.meta.telemetry.retry_count ?? 0) > 0 && (
+                                  <>
+                                    {' '}· <b style={{ color: '#d97706' }}>
+                                      [自动退避重试 ×{it.meta.telemetry.retry_count}: {(it.meta.telemetry.retry_reasons || []).join(', ')}]
+                                    </b>
+                                  </>
+                                )}
                               </p>
                             )}
                             {it.status === 'completed' && (

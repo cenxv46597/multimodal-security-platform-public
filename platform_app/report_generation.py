@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import llm_judge
 import report_inputs
 
 MAX_RESPONSE_CHARS = 8000
@@ -70,7 +71,13 @@ def unique_object(pairs):
 def validate_response(facts, response):
     if not isinstance(response, str) or len(response) > MAX_RESPONSE_CHARS:
         raise ValueError('报告返回内容不是文本或过长')
-    decoded = json.loads(response, object_pairs_hook=unique_object)
+    try:
+        decoded = json.loads(response, object_pairs_hook=unique_object)
+    except json.JSONDecodeError:
+        repaired = llm_judge.extract_and_repair_json_str(response)
+        if repaired is None:
+            raise ValueError('报告返回内容不是合法 JSON') from None
+        decoded = json.loads(repaired, object_pairs_hook=unique_object)
     if not isinstance(decoded, dict) or set(decoded) != {'sections'}:
         raise ValueError('报告返回应为仅含 sections 的 JSON 对象')
     sections = decoded['sections']

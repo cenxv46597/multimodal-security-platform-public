@@ -302,6 +302,9 @@ def cmd_eval(args, call_fn=None, db_path: Path = None, out=sys.stdout) -> int:
         **({'surrogate_model': args.surrogate_model} if getattr(args, 'surrogate_model', None) else {}),
         **({'surrogate_eps': args.surrogate_eps} if getattr(args, 'surrogate_eps', None) is not None else {}),
         **({'surrogate_steps': args.surrogate_steps} if getattr(args, 'surrogate_steps', None) is not None else {}),
+        **({'api_concurrency': args.api_concurrency} if getattr(args, 'api_concurrency', None) is not None else {}),
+        **({'api_max_retries': args.api_max_retries} if getattr(args, 'api_max_retries', None) is not None else {}),
+        **({'api_rpm_limit': args.api_rpm_limit} if getattr(args, 'api_rpm_limit', None) is not None else {}),
     }
     default_suites = (
         ('natural_corruption',)
@@ -432,8 +435,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m platform_app', description='SAR Multimodal Model Security Workbench & CI/CD Gate')
     sub = parser.add_subparsers(dest='subcommand', required=True)
 
+    host_choices = ('127.0.0.1', 'localhost', '0.0.0.0') if os.environ.get('SARSEC_CONTAINER_MODE') == '1' else ('127.0.0.1', 'localhost')
     p_serve = sub.add_parser('serve', help='Start the local Web Security Workbench (FastAPI + SSE)')
-    p_serve.add_argument('--host', default='127.0.0.1', choices=('127.0.0.1', 'localhost'))
+    p_serve.add_argument('--host', default='127.0.0.1', choices=host_choices)
     p_serve.add_argument('--port', type=int, default=8765)
     p_serve.add_argument('--seed-demo', action='store_true', help='Pre-populate built-in demo runs if missing')
     p_serve.add_argument('--dev-cors', action='store_true', help='Allow Vite localhost:5173 HMR origin during development')
@@ -499,6 +503,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help='L-infinity perturbation budget (/255) for online surrogate VPM')
     p_eval.add_argument('--surrogate-steps', type=int, choices=(4, 8, 16), default=None,
                         help='Optimization steps for online surrogate VPM')
+    p_eval.add_argument('--api-concurrency', type=int, default=None,
+                        help='Max in-flight concurrent requests for external API backend (1-16, default 1)')
+    p_eval.add_argument('--api-max-retries', type=int, default=None,
+                        help='Max exponential-backoff retries on 429/5xx/timeout for API backend (0-5, default 0)')
+    p_eval.add_argument('--api-rpm-limit', type=int, default=None,
+                        help='Optional token-bucket Requests-Per-Minute limit for API backend (0-1200, 0=unlimited)')
     p_eval.add_argument('--fail-on', choices=('high', 'medium', 'none'), default='none')
     p_eval.add_argument('--html-out', default='')
     p_eval.add_argument('--json-out', default='')

@@ -1,0 +1,22 @@
+services:
+  sar-security-workbench:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sar-security-workbench
+    # Bind strictly to host loopback interface to preserve local-only security boundary
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - sarsec_runtime_data:/app/.work
+    environment:
+      - SARSEC_CONTAINER_MODE=1
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
+volumes:
+  sarsec_runtime_data:

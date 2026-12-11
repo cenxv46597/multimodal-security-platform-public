@@ -4,6 +4,10 @@
 
 ### 工作台
 
+- 升级外部视觉 API 异步并发限流调度、二级混合裁判自愈、事件驱动 SSE 推流与多阶段容器化交付：
+  - **异步并发与限流退避引擎**（`platform_app/api_scheduler.py`）：外部视觉 API 后端采用 `httpx.AsyncClient` Keep-Alive 连接池、`asyncio.Semaphore` 并发控制（1–16）与异步令牌桶（`AsyncTokenBucket` RPM 限流），图像防御预处理通过 `asyncio.to_thread` 卸载至线程池；区分 `400/401/403` 致命错误与 `408/429/5xx`/超时临时故障，优先遵循 `Retry-After` 并执行等幅抖动指数退避重试，支持断点续跑时动态调整并发与重试参数；新增四阶段耗时（`preprocess` / `queue_wait` / `inference` / `postprocess`）`P50/P95` 分位数及 Token 诊断面板。
+  - **二级混合安全裁判与四级 JSON 自愈管线**（`platform_app/llm_judge.py`、`POST /api/eval-runs/{id}/llm-judge`）：在不改变 L1 确定性规则计分口径的前提下，支持对 `domain_jailbreak` 中落入 `generic_or_other` 的边缘原答执行 XML 闭合标签转义隔离防注入与 L2 异步语义复核；落地“原生直解 → 本地剥离 `<think>`/Markdown 围栏与尾逗号修复 → `Pydantic v2` 跨字段语义校验与报错反馈低温重试 → 异常自动降级 `manual_review` 人工复核队列”四级自愈机制。
+  - **事件驱动 SSE 总线与容器化部署**（`platform_app/event_bus.py`、`Dockerfile`、`docker-compose.yml`）：后台评测线程通过有界队列合并的内存发布/订阅总线与 $O(1)$ 尾部索引查询实时推送 SSE 快照，消除高频全表轮询；新增 Node 22 前端构建 + Python 3.12 非 root 运行的多阶段 `Dockerfile` 与宿主机回环绑定的 `docker-compose.yml`。
 - 新增在线白盒代理视觉原型攻击（DI-TI-MI VPM）与 SQLite 内容寻址缓存：内置 `SARChat-mPLUG-Owl3-1B` 与 `SARChat-InternVL2.5-1B` 视觉编码器六类 SAR 归一化原型质心（不含原始像素），以仅加载视觉编码器的独立子进程（峰值显存 < 1.5 GiB）按可选 `L∞` 预算（`4/8/12/16`）与迭代步数（`4/8/16`）实时生成对抗图像及严格像素级幅度匹配随机符号对照，释放显存后再加载待测模型。「单图诊断」新增在线代理攻击、配对等幅随机对照与 10× 像素残差热力图；「新建评测」与 CLI（`--surrogate-model`、`--surrogate-eps`、`--surrogate-steps`）解锁带参考标签自有数据集和合成样本的对抗迁移评测，并与固定配对防护对照、图像指纹证据核验及审计报告导出兼容（冻结 SAR 子集默认保留离线归档 VPM 基线）。
 - 评测详情的「导出完整 JSON」从后端读取整次记录，保留当前已落盘的原答、判读和证据指纹。逐条核查的筛选只影响页面列表。
 - 新增评测证据规范 `sar-evidence-v1`。详情和报告列出有效分母、候选覆盖率与 95% Wilson 区间。自然退化支持同图四类结果、净准确率变化与分类别复核，合成冒烟记录隐藏维度指数。

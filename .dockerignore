@@ -1,0 +1,18 @@
+# Exclude heavy local virtualenvs, model weights, caches, and private runtime data from Docker build context
+.git
+.github
+.cursor
+.cache
+.venv*
+venv
+.work
+__pycache__
+*.py[cod]
+*.sqlite3
+models/
+data/
+runs/
+third_party/
+frontend/node_modules/
+docs/模板/
+docs/research/figures_20261127/

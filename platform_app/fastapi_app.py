@@ -19,6 +19,7 @@ import catalog
 import datasets
 import defense_ab
 import eval_suites
+import event_bus
 import external_evaluation
 import historical_report
 import jobs
@@ -107,7 +108,7 @@ def create_app(
             is_upload = path in ('/api/simulate-transform', '/api/simulate-evaluate')
             is_large = (
                 path in ('/api/external-evaluation', '/api/eval-runs', '/api/eval-runs/readiness')
-                or (path.startswith('/api/eval-runs/') and path.endswith(('/llm-report', '/llm-report/stream', '/resume')))
+                or (path.startswith('/api/eval-runs/') and path.endswith(('/llm-report', '/llm-report/stream', '/llm-judge', '/resume')))
             )
             max_len = 6 * 1024 * 1024 if is_upload else (8192 if is_large else 1024)
             if is_batch_upload:
@@ -260,43 +261,53 @@ def create_app(
 
     @app.get('/api/eval-runs/{run_id}/events', tags=['evaluation', 'sse'])
     async def api_stream_run_events(run_id: str, request: Request):
-        initial = eval_suites.get_run(run_id, db_path=_effective_db())
+        initial = eval_suites.get_run_stream_snapshot(run_id, tail_limit=40, db_path=_effective_db())
         if not initial:
             return JSONResponse({'error': '评测记录不存在'}, status_code=404)
 
         async def event_generator():
+            # Subscribe BEFORE reading fresh snapshot to prevent race window missed events
+            sub = event_bus.GLOBAL_RUN_BUS.subscribe(run_id)
             last_sig = None
             last_ping = time.monotonic()
-            while True:
-                if await request.is_disconnected():
-                    break
-                run = await asyncio.to_thread(eval_suites.get_run, run_id, None, None, _effective_db())
-                if not run:
-                    yield _sse_frame('deleted', {'id': run_id})
-                    break
-                sig = (
-                    run['status'],
-                    run['completed_calls'],
-                    run.get('active_suite'),
-                    run.get('active_sample'),
-                    run.get('updated_at'),
-                )
-                if sig != last_sig:
-                    last_sig = sig
-                    # Omit full items array on intermediate progress ticks to keep SSE frames compact;
-                    # send full run payload when terminal or small.
-                    compact = dict(run)
-                    if run['status'] in ('queued', 'running') and len(compact.get('items') or []) > 40:
-                        compact['items'] = compact['items'][-40:]
-                    yield _sse_frame('snapshot', {'run': compact})
-                    last_ping = time.monotonic()
-                if run['status'] not in ('queued', 'running'):
-                    yield _sse_frame('done', {'id': run_id, 'status': run['status']})
-                    break
-                if time.monotonic() - last_ping >= 12.0:
-                    yield ': keepalive\n\n'
-                    last_ping = time.monotonic()
-                await asyncio.sleep(0.45)
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    run = await asyncio.to_thread(eval_suites.get_run_stream_snapshot, run_id, 40, _effective_db())
+                    if not run:
+                        yield _sse_frame('deleted', {'id': run_id})
+                        break
+                    sig = (
+                        run['status'],
+                        run['completed_calls'],
+                        run.get('active_suite'),
+                        run.get('active_sample'),
+                        run.get('updated_at'),
+                    )
+                    if sig != last_sig:
+                        last_sig = sig
+                        yield _sse_frame('snapshot', {'run': run})
+                        last_ping = time.monotonic()
+                    if run['status'] not in ('queued', 'running'):
+                        yield _sse_frame('done', {'id': run_id, 'status': run['status']})
+                        break
+
+                    # Await event-driven pub/sub push (with 2.0s safety timeout for disconnect/keepalive check)
+                    try:
+                        evt = await asyncio.wait_for(sub.queue.get(), timeout=2.0)
+                        # Drain any coalesced intermediate ticks so we emit one fresh snapshot
+                        while not sub.queue.empty():
+                            evt = sub.queue.get_nowait()
+                        if evt.get('type') == 'deleted':
+                            yield _sse_frame('deleted', {'id': run_id})
+                            break
+                    except asyncio.TimeoutError:
+                        if time.monotonic() - last_ping >= 12.0:
+                            yield ': keepalive\n\n'
+                            last_ping = time.monotonic()
+            finally:
+                event_bus.GLOBAL_RUN_BUS.unsubscribe(sub)
 
         return StreamingResponse(
             event_generator(),
@@ -379,6 +390,18 @@ def create_app(
             return {'id': run_id, 'resumed': True}
         except KeyError:
             return JSONResponse({'error': '评测记录不存在'}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({'error': str(exc)}, status_code=400)
+
+    @app.post('/api/eval-runs/{run_id}/llm-judge', tags=['evaluation'])
+    def api_audit_run_llm_judge(run_id: str, payload: schemas.LlmJudgeAuditPayload):
+        try:
+            result = eval_suites.audit_run_with_llm_judge(run_id, payload.model_dump(), db_path=_effective_db())
+            return result
+        except KeyError:
+            return JSONResponse({'error': '评测记录不存在'}, status_code=404)
+        except eval_suites.EvalRunActiveError as exc:
+            return JSONResponse({'error': str(exc)}, status_code=409)
         except ValueError as exc:
             return JSONResponse({'error': str(exc)}, status_code=400)
 

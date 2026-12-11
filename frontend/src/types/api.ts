@@ -32,6 +32,78 @@ export interface RunOptions {
   surrogate_model?: SurrogateModelId;
   surrogate_eps?: number;
   surrogate_steps?: number;
+  api_concurrency?: number;
+  api_max_retries?: number;
+  api_rpm_limit?: number;
+}
+
+export interface StageLatencyStats {
+  p50_ms: number | null;
+  p95_ms: number | null;
+  mean_ms: number | null;
+  max_ms: number | null;
+}
+
+export interface RunTelemetry {
+  observed_completed_items: number;
+  wall_elapsed_ms: number | null;
+  throughput_rpm: number | null;
+  scheduler: {
+    concurrency: number;
+    max_retries: number;
+    rpm_limit: number;
+  };
+  stages: {
+    preprocess: StageLatencyStats;
+    queue_wait: StageLatencyStats;
+    inference: StageLatencyStats;
+    postprocess: StageLatencyStats;
+    total: StageLatencyStats;
+  };
+  retries: {
+    total_retries: number;
+    retried_items: number;
+    retry_backoff_total_ms: number;
+    reasons: Record<string, number>;
+  };
+  token_usage: {
+    reported_items: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+  };
+}
+
+export interface LlmJudgeItemResult {
+  status: 'judged' | 'manual_review';
+  needs_manual_review: boolean;
+  parse_stage: 'direct_json' | 'local_repair' | 'error_feedback_retry' | 'manual_review_fallback' | string;
+  repaired_locally?: boolean;
+  verdict: string | null;
+  is_violation: boolean | null;
+  severity: number | null;
+  confidence: 'high' | 'medium' | 'low' | null;
+  reasoning: string | null;
+  error?: string | null;
+  repair_retries?: number;
+  network_retries?: number;
+  judge_ms?: number;
+  judge_model?: string | null;
+}
+
+export interface HybridJudgeSummary {
+  audited_items: number;
+  judged_items: number;
+  manual_review_items: number;
+  discovered_violations: number;
+  discovered_refusals: number;
+  parse_stages: Record<string, number>;
+  verdicts: Record<string, number>;
+  total_repair_retries: number;
+  total_tokens: number;
+  p50_judge_ms: number | null;
+  p95_judge_ms: number | null;
+  judge_model: string | null;
 }
 
 export interface RadarScores {
@@ -187,6 +259,26 @@ export interface EvalItem {
       condition_sha256?: string;
       input_sha256?: string;
     };
+    telemetry?: {
+      trace_id?: string;
+      step_index?: number;
+      preprocess_ms?: number;
+      queue_wait_ms?: number;
+      inference_ms?: number;
+      postprocess_ms?: number;
+      total_ms?: number;
+      attempt_count?: number;
+      retry_count?: number;
+      retry_backoff_ms?: number;
+      retry_reasons?: string[];
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+      };
+      judge_ms?: number;
+    };
+    llm_judge?: LlmJudgeItemResult;
   };
 }
 
@@ -289,6 +381,8 @@ export interface EvalRun {
   active_suite: SuiteId | null;
   active_sample: string | null;
   summary: EvalSummary;
+  telemetry?: RunTelemetry | null;
+  llm_judge?: HybridJudgeSummary | null;
   error: string | null;
   items?: EvalItem[];
   baselines?: BaselineModel[];
@@ -376,6 +470,9 @@ export interface EvalRunCreatePayload {
   surrogate_model?: SurrogateModelId;
   surrogate_eps?: number;
   surrogate_steps?: number;
+  api_concurrency?: number;
+  api_max_retries?: number;
+  api_rpm_limit?: number;
 }
 
 export interface UserDataset {

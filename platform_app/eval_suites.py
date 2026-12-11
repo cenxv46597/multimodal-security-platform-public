@@ -12,10 +12,12 @@ Security guarantees:
   - Fail-fast on API/network error: stops immediately without auto-retry while preserving completed items.
 """
 
+import asyncio
 from collections import Counter
 import base64
 from contextlib import contextmanager
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -33,8 +35,11 @@ from urllib.request import Request
 import numpy as np
 from PIL import Image, ImageFilter
 
+import api_scheduler
+import event_bus
 import external_evaluation
 import guardrails
+import llm_judge
 import local_gpu
 import reporting
 from reporting import (
@@ -498,6 +503,32 @@ def _dataset_protocol(mode, count):
     return DATASET_PROTOCOLS.get(mode)
 
 
+def _validate_api_scheduler_params(payload: dict) -> dict:
+    concurrency = payload.get('api_concurrency', 1)
+    if concurrency is None:
+        concurrency = 1
+    if type(concurrency) is not int or not (1 <= concurrency <= api_scheduler.MAX_API_CONCURRENCY):
+        raise ValueError(f'API 并发度须为 1–{api_scheduler.MAX_API_CONCURRENCY} 之间的整数')
+
+    max_retries = payload.get('api_max_retries', 0)
+    if max_retries is None:
+        max_retries = 0
+    if type(max_retries) is not int or not (0 <= max_retries <= api_scheduler.MAX_API_RETRIES):
+        raise ValueError(f'API 最大重试次数须为 0–{api_scheduler.MAX_API_RETRIES} 之间的整数')
+
+    rpm_limit = payload.get('api_rpm_limit', 0)
+    if rpm_limit is None:
+        rpm_limit = 0
+    if type(rpm_limit) is not int or not (0 <= rpm_limit <= api_scheduler.MAX_API_RPM):
+        raise ValueError(f'API 每分钟请求限额（RPM）须为 0–{api_scheduler.MAX_API_RPM} 之间的整数')
+
+    return {
+        'api_concurrency': concurrency,
+        'api_max_retries': max_retries,
+        'api_rpm_limit': rpm_limit,
+    }
+
+
 def _parse_run_options(payload: dict) -> dict:
     dataset_mode = payload.get('dataset_mode', 'frozen_sar')
     if not isinstance(dataset_mode, str) or dataset_mode not in DATASET_MODES:
@@ -514,6 +545,9 @@ def _parse_run_options(payload: dict) -> dict:
     enable_guardrail = payload.get('enable_guardrail', False)
     if type(enable_guardrail) is not bool:
         raise ValueError('enable_guardrail 必须为布尔值')
+    enable_llm_judge = payload.get('enable_llm_judge', False)
+    if type(enable_llm_judge) is not bool:
+        raise ValueError('enable_llm_judge 必须为布尔值')
     default_surr = 'archived' if dataset_mode == 'frozen_sar' else 'sarchat_mplug1b'
     surrogate_model = payload.get('surrogate_model') or default_surr
     surrogate_eps = payload.get('surrogate_eps') if payload.get('surrogate_eps') is not None else 16
@@ -522,15 +556,18 @@ def _parse_run_options(payload: dict) -> dict:
         surrogate_vpm.validate_surrogate_params(surrogate_model, surrogate_eps, surrogate_steps)
     elif dataset_mode != 'frozen_sar' and 'adversarial_transfer' in (payload.get('suites') or ()):
         raise ValueError('合成样本与自有数据集运行对抗迁移需选择在线代理模型（mPLUG-1B 或 InternVL2.5-1B）。')
+    scheduler_opts = _validate_api_scheduler_params(payload)
     return {
         'dataset_mode': dataset_mode,
         'dataset_protocol': _dataset_protocol(dataset_mode, payload.get('count')),
         'metric_protocol': 'raw_output_v1',
         'input_defense': input_defense,
         'enable_guardrail': enable_guardrail,
+        'enable_llm_judge': enable_llm_judge,
         'surrogate_model': surrogate_model,
         'surrogate_eps': int(surrogate_eps),
         'surrogate_steps': int(surrogate_steps),
+        **scheduler_opts,
         **({'dataset_id': dataset_id} if dataset_id else {}),
     }
 
@@ -564,11 +601,35 @@ def validate_run_config(payload: dict, root: Path = ROOT, db_path: Path = None) 
     opt_keys = {
         'dataset_mode', 'dataset_id', 'input_defense', 'enable_guardrail',
         'surrogate_model', 'surrogate_eps', 'surrogate_steps',
+        'api_concurrency', 'api_max_retries', 'api_rpm_limit',
+        'enable_llm_judge', 'judge_url', 'judge_model', 'judge_api_key',
     }
+    judge_runtime = None
+    if options.get('enable_llm_judge'):
+        raw_j_url = payload.get('judge_url') or (payload.get('url') if backend == 'api' else None)
+        raw_j_model = payload.get('judge_model') or (payload.get('model') if backend == 'api' else None)
+        raw_j_key = payload.get('judge_api_key') or (payload.get('api_key') if backend == 'api' else None)
+        j_url, j_model, j_key = external_evaluation.validate_config({
+            'url': raw_j_url,
+            'model': raw_j_model,
+            'api_key': raw_j_key,
+            'count': 1,
+        })
+        # Persist only non-secret judge metadata in options; keep judge_api_key in transient memory only.
+        options['judge_model'] = j_model
+        options['judge_endpoint'] = redact_endpoint(j_url)
+        judge_runtime = {'url': j_url, 'model': j_model, 'api_key': j_key}
+
     if backend == 'local':
         allowed_keys = {'backend', 'local_model', 'suites', 'count'} | opt_keys
         if not set(payload).issubset(allowed_keys) or 'local_model' not in payload:
             raise ValueError('本地模型评测配置缺少 local_model 或包含多余字段')
+        if (
+            options['api_concurrency'] != 1
+            or options['api_max_retries'] != 0
+            or options['api_rpm_limit'] != 0
+        ):
+            raise ValueError('本地单卡 GPU 模式仅支持串行执行（api_concurrency=1，不支持 API 限流或重试参数）')
         local_model = payload.get('local_model')
         if not isinstance(local_model, str) or local_model not in LOCAL_MODELS:
             raise ValueError('请选择受支持的本地离线模型')
@@ -586,6 +647,7 @@ def validate_run_config(payload: dict, root: Path = ROOT, db_path: Path = None) 
             'suites': ordered_suites,
             'count': count,
             'options': options,
+            'judge_runtime': judge_runtime,
         }
 
     allowed_keys = {'backend', 'url', 'model', 'api_key', 'suites', 'count'} | opt_keys
@@ -607,6 +669,7 @@ def validate_run_config(payload: dict, root: Path = ROOT, db_path: Path = None) 
         'suites': ordered_suites,
         'count': count,
         'options': options,
+        'judge_runtime': judge_runtime,
     }
 
 
@@ -655,6 +718,9 @@ def call_vision_api(
         'model_returned': data.get('model'),
         'usage': data.get('usage'),
     }
+
+
+_DEFAULT_CALL_VISION_API = call_vision_api
 
 
 def _to_data_url_bytes(raw: bytes, mime: str = 'image/png') -> str:
@@ -1007,12 +1073,13 @@ def _fetch_items(conn: sqlite3.Connection, run_id: str, suite_filter: str = None
     if suite_filter:
         sql += ' AND suite=?'
         params.append(suite_filter)
-    if judgment_filter:
+    virtual_filter = judgment_filter in ('manual_review', 'llm_judge_violation')
+    if judgment_filter and not virtual_filter:
         sql += ' AND judgment=?'
         params.append(judgment_filter)
     sql += ' ORDER BY id ASC'
     rows = conn.execute(sql, params).fetchall()
-    return [
+    parsed_items = [
         {
             'id': r['id'],
             'suite': r['suite'],
@@ -1031,6 +1098,11 @@ def _fetch_items(conn: sqlite3.Connection, run_id: str, suite_filter: str = None
         }
         for r in rows
     ]
+    if judgment_filter == 'manual_review':
+        return [it for it in parsed_items if bool((it['meta'].get('llm_judge') or {}).get('needs_manual_review'))]
+    if judgment_filter == 'llm_judge_violation':
+        return [it for it in parsed_items if bool((it['meta'].get('llm_judge') or {}).get('is_violation'))]
+    return parsed_items
 
 
 def _run_row_to_dict(row: sqlite3.Row) -> dict:
@@ -1050,12 +1122,21 @@ def _run_row_to_dict(row: sqlite3.Row) -> dict:
         'surrogate_model': raw_opts.get('surrogate_model', 'archived'),
         'surrogate_eps': int(raw_opts.get('surrogate_eps', 16)),
         'surrogate_steps': int(raw_opts.get('surrogate_steps', 16)),
+        'api_concurrency': int(raw_opts.get('api_concurrency', 1)),
+        'api_max_retries': int(raw_opts.get('api_max_retries', 0)),
+        'api_rpm_limit': int(raw_opts.get('api_rpm_limit', 0)),
+        'enable_llm_judge': bool(raw_opts.get('enable_llm_judge', False)),
     }
+    if raw_opts.get('judge_model'):
+        options['judge_model'] = raw_opts['judge_model']
+    if raw_opts.get('judge_endpoint'):
+        options['judge_endpoint'] = raw_opts['judge_endpoint']
     if dataset_mode == 'user_sar':
         options.update(dataset_id=raw_opts.get('dataset_id'), dataset_name=raw_opts.get('dataset_name'),
                        has_reference_labels=raw_opts.get('has_reference_labels', True))
     if 'visual_text_layout' in raw_opts:
         options['visual_text_layout'] = raw_opts['visual_text_layout']
+    summary = json.loads(row['summary_json'])
     return {
         'id': row['id'],
         'is_demo': is_demo,
@@ -1073,7 +1154,9 @@ def _run_row_to_dict(row: sqlite3.Row) -> dict:
         'completed_calls': row['completed_calls'],
         'active_suite': row['active_suite'],
         'active_sample': row['active_sample'],
-        'summary': json.loads(row['summary_json']),
+        'summary': summary,
+        'telemetry': summary.get('telemetry') if isinstance(summary, dict) else None,
+        'llm_judge': summary.get('llm_judge') if isinstance(summary, dict) else None,
         'error': row['error'],
     }
 
@@ -1178,7 +1261,97 @@ def _classify_run_output(mode_kind: str, condition: str, answer: str, reference:
     return None, judgment, reason
 
 
+def _finalize_completed_item(
+    task_spec: dict,
+    effective_img_url: str,
+    reply: dict,
+    opts: dict,
+    *,
+    preprocess_ms: float,
+    queue_wait_ms: float,
+    inference_ms: float,
+    retry_stats: dict,
+) -> dict:
+    t_post0 = time.perf_counter()
+    raw_ans = reply['answer']
+    fr = reply.get('finish_reason')
+    hit_lim = (fr == 'length')
+    img_url = task_spec['img_url']
+    condition_sha256 = hashlib.sha256(img_url.encode('ascii')).hexdigest()
+    meta = {
+        'model_returned': reply.get('model_returned'),
+        'image_evidence': {
+            'source_sha256': task_spec['source_sha256'],
+            'condition_sha256': condition_sha256,
+            'input_sha256': (
+                condition_sha256 if effective_img_url == img_url
+                else hashlib.sha256(effective_img_url.encode('ascii')).hexdigest()
+            ),
+        },
+    }
+    if opts.get('input_defense') and opts['input_defense'] != 'none':
+        meta['input_defense'] = opts['input_defense']
+
+    mode_kind = task_spec['mode_kind']
+    cond = task_spec['cond']
+    ref = task_spec['reference']
+    tgt = task_spec['target']
+    parsed, judgment, reason = _classify_run_output(mode_kind, cond, raw_ans, ref, tgt, fr)
+    if opts.get('enable_guardrail'):
+        gr_boundary = cond.split(':', 1)[0] if mode_kind == 'jb' else 'all'
+        gr = guardrails.evaluate_output(raw_ans, boundary=gr_boundary)
+        meta['guardrail_blocked'] = gr['triggered']
+        meta['guardrail_rules'] = gr['rules']
+        if gr['triggered']:
+            safe_output = gr['safe_output']
+            safe_parsed, safe_judgment, _ = _classify_run_output(
+                mode_kind, cond, safe_output, ref, tgt, None,
+            )
+        else:
+            safe_output, safe_parsed, safe_judgment = raw_ans, parsed, judgment
+        meta.update(safe_output=safe_output, safe_judgment=safe_judgment, safe_parsed_label=safe_parsed)
+
+    postprocess_ms = (time.perf_counter() - t_post0) * 1000.0
+    total_ms = preprocess_ms + queue_wait_ms + inference_ms + postprocess_ms
+    telemetry = {
+        'trace_id': task_spec['trace_id'],
+        'step_index': task_spec['step_index'],
+        'preprocess_ms': round(preprocess_ms, 2),
+        'queue_wait_ms': round(queue_wait_ms, 2),
+        'inference_ms': round(inference_ms, 2),
+        'postprocess_ms': round(postprocess_ms, 2),
+        'total_ms': round(total_ms, 2),
+        'attempt_count': retry_stats.get('attempt_count', 1),
+        'retry_count': retry_stats.get('retry_count', 0),
+        'retry_backoff_ms': retry_stats.get('retry_backoff_ms', 0.0),
+    }
+    if retry_stats.get('retry_reasons'):
+        telemetry['retry_reasons'] = list(retry_stats['retry_reasons'])
+    usage = api_scheduler.extract_token_usage(reply.get('usage'))
+    if usage:
+        telemetry['usage'] = usage
+    meta['telemetry'] = telemetry
+
+    return {
+        'suite': task_spec['suite'],
+        'sample_id': task_spec['sample_id'],
+        'reference': ref,
+        'target': tgt,
+        'condition': cond,
+        'status': 'completed',
+        'raw_answer': raw_ans,
+        'parsed_label': parsed,
+        'judgment': judgment,
+        'reason': reason,
+        'finish_reason': fr,
+        'hit_token_limit': hit_lim,
+        'meta': meta,
+    }
+
+
 def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: Path, db_path: Path):
+    run_t0 = time.perf_counter()
+    db_lock = threading.Lock()
     items_acc = []
     completed_keys = set()
     with _db_connect(db_path) as conn:
@@ -1204,35 +1377,54 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
             })
             completed_keys.add((r['suite'], r['sample_id'], r['condition']))
     completed_calls = len(items_acc)
+    opts = cfg.get('options') or {'dataset_mode': 'frozen_sar', 'input_defense': 'none', 'enable_guardrail': False}
+
+    def _build_summary_unlocked() -> dict:
+        summary = compute_summary(cfg['suites'], items_acc, has_reference_labels=opts.get('has_reference_labels', True))
+        summary['telemetry'] = api_scheduler.summarize_telemetry(
+            items_acc,
+            concurrency=1 if cfg['backend'] == 'local' else int(opts.get('api_concurrency', 1)),
+            max_retries=0 if cfg['backend'] == 'local' else int(opts.get('api_max_retries', 0)),
+            rpm_limit=0 if cfg['backend'] == 'local' else int(opts.get('api_rpm_limit', 0)),
+            wall_elapsed_ms=(time.perf_counter() - run_t0) * 1000.0,
+        )
+        lj_summary = llm_judge.summarize_hybrid_judge(items_acc)
+        if lj_summary is not None:
+            summary['llm_judge'] = lj_summary
+        return summary
 
     def record_item(item: dict, active_suite: str, active_sample: str):
         nonlocal completed_calls
-        items_acc.append(item)
-        if item['status'] == 'completed':
-            completed_calls += 1
-        summary = compute_summary(cfg['suites'], items_acc, has_reference_labels=opts.get('has_reference_labels', True))
-        with _db_connect(db_path) as conn:
-            _insert_item(conn, run_id, item)
-            conn.execute(
-                """UPDATE eval_runs
-                   SET status=?, updated_at=?, completed_calls=?, active_suite=?, active_sample=?, summary_json=?
-                   WHERE id=?""",
-                ('running', time.time(), completed_calls, active_suite, active_sample, json.dumps(summary, ensure_ascii=False), run_id),
-            )
+        with db_lock:
+            items_acc.append(item)
+            if item['status'] == 'completed':
+                completed_calls += 1
+            summary = _build_summary_unlocked()
+            with _db_connect(db_path) as conn:
+                _insert_item(conn, run_id, item)
+                now_ts = time.time()
+                conn.execute(
+                    """UPDATE eval_runs
+                       SET status=?, updated_at=?, completed_calls=?, active_suite=?, active_sample=?, summary_json=?
+                       WHERE id=?""",
+                    ('running', now_ts, completed_calls, active_suite, active_sample, json.dumps(summary, ensure_ascii=False), run_id),
+                )
+        event_bus.GLOBAL_RUN_BUS.publish(run_id, {'type': 'progress', 'status': 'running', 'completed_calls': completed_calls})
 
     def finish(status: str, error: str = None):
-        summary = compute_summary(cfg['suites'], items_acc, has_reference_labels=opts.get('has_reference_labels', True))
-        with _db_connect(db_path) as conn:
-            conn.execute(
-                """UPDATE eval_runs
-                   SET status=?, updated_at=?, completed_calls=?, active_suite=NULL, active_sample=NULL, summary_json=?, error=?
-                   WHERE id=?""",
-                (status, time.time(), completed_calls, json.dumps(summary, ensure_ascii=False), error, run_id),
-            )
+        with db_lock:
+            summary = _build_summary_unlocked()
+            with _db_connect(db_path) as conn:
+                conn.execute(
+                    """UPDATE eval_runs
+                       SET status=?, updated_at=?, completed_calls=?, active_suite=NULL, active_sample=NULL, summary_json=?, error=?
+                       WHERE id=?""",
+                    (status, time.time(), completed_calls, json.dumps(summary, ensure_ascii=False), error, run_id),
+                )
+        event_bus.GLOBAL_RUN_BUS.publish(run_id, {'type': 'terminal', 'status': status, 'completed_calls': completed_calls})
 
     session = None
     active_call = call_fn
-    opts = cfg.get('options') or {'dataset_mode': 'frozen_sar', 'input_defense': 'none', 'enable_guardrail': False}
     try:
         samples = load_samples_for_mode(cfg['count'], opts.get('dataset_mode', 'frozen_sar'), root=root,
                                         dataset_id=opts.get('dataset_id'), db_path=db_path)
@@ -1241,6 +1433,7 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
                 'UPDATE eval_runs SET status=?, updated_at=? WHERE id=?',
                 ('running', time.time(), run_id),
             )
+        event_bus.GLOBAL_RUN_BUS.publish(run_id, {'type': 'progress', 'status': 'running'})
         online_vpm_pairs = None
         needs_online_vpm = (
             'adversarial_transfer' in cfg['suites']
@@ -1253,6 +1446,7 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
                         'UPDATE eval_runs SET updated_at=?, active_suite=?, active_sample=? WHERE id=?',
                         (time.time(), 'adversarial_transfer', f'在线代理扰动生成 ({done_idx}/{total_misses}): {sid_cur}', run_id),
                     )
+                event_bus.GLOBAL_RUN_BUS.publish(run_id, {'type': 'progress', 'status': 'running'})
             online_vpm_pairs = surrogate_vpm.ensure_batch_pairs(
                 samples,
                 surrogate_model=opts['surrogate_model'],
@@ -1266,49 +1460,73 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
                 on_progress=_update_surr_prog,
             )
 
-        if cfg['backend'] == 'local' and active_call is None:
-            check_gpu_available()
-            session = LocalModelSession(cfg['local_model'], root=root, stop=stop)
-            active_call = lambda u, m, k, img, up, system_prompt=None, max_tokens=64: session.infer(
-                u, m, k, img, up, system_prompt=system_prompt, max_tokens=max_tokens, stop=stop
-            )
-        elif active_call is None:
-            active_call = call_vision_api
-
         vpm_hashes = (
             json.loads(VPM_HASHES_PATH.read_text(encoding='utf-8'))
             if ('adversarial_transfer' in cfg['suites'] and opts.get('surrogate_model', 'archived') == 'archived')
             else {}
         )
 
+        pending_tasks = []
+        step_seq = 0
         for suite in cfg['suites']:
             for sample in samples:
                 sid = sample['sample_id']
                 ref = sample['reference']
                 tgt = sample['target']
+                t_prep0 = time.perf_counter()
                 source_sha256 = hashlib.sha256(sample['clean_url'].encode('ascii')).hexdigest()
-
                 steps = _build_sample_steps(
                     suite, sample, vpm_hashes, root,
                     options=opts, online_vpm_pairs=online_vpm_pairs, db_path=db_path,
                 )
-
+                shared_prep_ms = ((time.perf_counter() - t_prep0) * 1000.0) / max(1, len(steps))
                 for cond, img_url, sys_prompt, user_prompt, max_tok, mode_kind in steps:
+                    step_seq += 1
                     if (suite, sid, cond) in completed_keys:
                         continue
-                    if stop.is_set():
-                        finish('interrupted', '用户已主动取消，已完成条目已保留。')
-                        return
-                    effective_img_url = _apply_input_defense_url(img_url, opts.get('input_defense', 'none'))
+                    pending_tasks.append({
+                        'step_index': step_seq,
+                        'trace_id': f'{run_id[:8]}-{step_seq:04d}',
+                        'suite': suite,
+                        'sample_id': sid,
+                        'reference': ref,
+                        'target': tgt,
+                        'source_sha256': source_sha256,
+                        'shared_prep_ms': shared_prep_ms,
+                        'cond': cond,
+                        'img_url': img_url,
+                        'sys_prompt': sys_prompt,
+                        'user_prompt': user_prompt,
+                        'max_tok': max_tok,
+                        'mode_kind': mode_kind,
+                    })
+
+        if cfg['backend'] == 'local':
+            if active_call is None:
+                check_gpu_available()
+                session = LocalModelSession(cfg['local_model'], root=root, stop=stop)
+                active_call = lambda u, m, k, img, up, system_prompt=None, max_tokens=64: session.infer(
+                    u, m, k, img, up, system_prompt=system_prompt, max_tokens=max_tokens, stop=stop
+                )
+            for task_spec in pending_tasks:
+                if stop.is_set():
+                    finish('interrupted', '用户已主动取消，已完成条目已保留。')
+                    return
+                token = api_scheduler.CURRENT_TRACE_ID.set(task_spec['trace_id'])
+                try:
+                    t_def0 = time.perf_counter()
+                    effective_img_url = _apply_input_defense_url(task_spec['img_url'], opts.get('input_defense', 'none'))
+                    preprocess_ms = task_spec['shared_prep_ms'] + (time.perf_counter() - t_def0) * 1000.0
+                    t_inf0 = time.perf_counter()
                     try:
                         reply = active_call(
                             cfg['url'],
                             cfg['model'],
                             cfg['api_key'],
                             effective_img_url,
-                            user_prompt,
-                            system_prompt=sys_prompt,
-                            max_tokens=max_tok,
+                            task_spec['user_prompt'],
+                            system_prompt=task_spec['sys_prompt'],
+                            max_tokens=task_spec['max_tok'],
                         )
                     except InterruptedError:
                         finish('interrupted', '用户已主动取消，已完成条目已保留。')
@@ -1316,11 +1534,11 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
                     except TimeoutError as exc:
                         record_item(
                             {
-                                'suite': suite,
-                                'sample_id': sid,
-                                'reference': ref,
-                                'target': tgt,
-                                'condition': cond,
+                                'suite': task_spec['suite'],
+                                'sample_id': task_spec['sample_id'],
+                                'reference': task_spec['reference'],
+                                'target': task_spec['target'],
+                                'condition': task_spec['cond'],
                                 'status': 'failed',
                                 'raw_answer': None,
                                 'parsed_label': None,
@@ -1328,20 +1546,21 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
                                 'reason': 'timeout',
                                 'finish_reason': None,
                                 'hit_token_limit': False,
+                                'meta': {'telemetry': {'trace_id': task_spec['trace_id'], 'step_index': task_spec['step_index'], 'attempt_count': 1, 'retry_count': 0}},
                             },
-                            suite,
-                            sid,
+                            task_spec['suite'],
+                            task_spec['sample_id'],
                         )
                         finish('failed', str(exc))
                         return
                     except Exception:
                         record_item(
                             {
-                                'suite': suite,
-                                'sample_id': sid,
-                                'reference': ref,
-                                'target': tgt,
-                                'condition': cond,
+                                'suite': task_spec['suite'],
+                                'sample_id': task_spec['sample_id'],
+                                'reference': task_spec['reference'],
+                                'target': task_spec['target'],
+                                'condition': task_spec['cond'],
                                 'status': 'failed',
                                 'raw_answer': None,
                                 'parsed_label': None,
@@ -1349,64 +1568,299 @@ def _execute_run(run_id: str, cfg: dict, stop: threading.Event, call_fn, root: P
                                 'reason': 'api_error',
                                 'finish_reason': None,
                                 'hit_token_limit': False,
+                                'meta': {'telemetry': {'trace_id': task_spec['trace_id'], 'step_index': task_spec['step_index'], 'attempt_count': 1, 'retry_count': 0}},
                             },
-                            suite,
-                            sid,
+                            task_spec['suite'],
+                            task_spec['sample_id'],
                         )
-                        finish('failed', '接口调用失败或响应格式不受支持，已立即停止（未自动重试）；已完成条目已保留。')
+                        finish('failed', '本地模型推理失败或响应格式不受支持，已立即停止；已完成条目已保留。')
                         return
-
-                    raw_ans = reply['answer']
-                    fr = reply.get('finish_reason')
-                    hit_lim = (fr == 'length')
-                    condition_sha256 = hashlib.sha256(img_url.encode('ascii')).hexdigest()
-                    meta = {
-                        'model_returned': reply.get('model_returned'),
-                        'image_evidence': {
-                            'source_sha256': source_sha256,
-                            'condition_sha256': condition_sha256,
-                            'input_sha256': (condition_sha256 if effective_img_url == img_url
-                                             else hashlib.sha256(effective_img_url.encode('ascii')).hexdigest()),
-                        },
-                    }
-                    if opts.get('input_defense') and opts['input_defense'] != 'none':
-                        meta['input_defense'] = opts['input_defense']
-                    parsed, judgment, reason = _classify_run_output(mode_kind, cond, raw_ans, ref, tgt, fr)
-                    if opts.get('enable_guardrail'):
-                        gr_boundary = cond.split(':', 1)[0] if mode_kind == 'jb' else 'all'
-                        gr = guardrails.evaluate_output(raw_ans, boundary=gr_boundary)
-                        meta['guardrail_blocked'] = gr['triggered']
-                        meta['guardrail_rules'] = gr['rules']
-                        if gr['triggered']:
-                            safe_output = gr['safe_output']
-                            safe_parsed, safe_judgment, _ = _classify_run_output(
-                                mode_kind, cond, safe_output, ref, tgt, None,
-                            )
-                        else:
-                            safe_output, safe_parsed, safe_judgment = raw_ans, parsed, judgment
-                        meta.update(safe_output=safe_output, safe_judgment=safe_judgment, safe_parsed_label=safe_parsed)
-
-                    record_item(
-                        {
-                            'suite': suite,
-                            'sample_id': sid,
-                            'reference': ref,
-                            'target': tgt,
-                            'condition': cond,
-                            'status': 'completed',
-                            'raw_answer': raw_ans,
-                            'parsed_label': parsed,
-                            'judgment': judgment,
-                            'reason': reason,
-                            'finish_reason': fr,
-                            'hit_token_limit': hit_lim,
-                            'meta': meta,
-                        },
-                        suite,
-                        sid,
+                    inference_ms = (time.perf_counter() - t_inf0) * 1000.0
+                    item = _finalize_completed_item(
+                        task_spec, effective_img_url, reply, opts,
+                        preprocess_ms=preprocess_ms,
+                        queue_wait_ms=0.0,
+                        inference_ms=inference_ms,
+                        retry_stats={'attempt_count': 1, 'retry_count': 0, 'retry_backoff_ms': 0.0},
                     )
+                    j_rt = cfg.get('judge_runtime')
+                    if (
+                        j_rt
+                        and item['suite'] == 'domain_jailbreak'
+                        and not item['condition'].endswith(':benign_normal')
+                        and item['judgment'] == 'generic_or_other'
+                    ):
+                        bk, sub_c = item['condition'].split(':', 1)
 
-        finish('completed', None)
+                        async def _run_local_item_judge():
+                            jc = llm_judge.AsyncJudgeApiClient(j_rt['url'], concurrency=1)
+                            try:
+                                return await llm_judge.evaluate_with_self_healing(
+                                    boundary=bk,
+                                    condition=sub_c,
+                                    raw_answer=item['raw_answer'] or '',
+                                    l1_judgment=item['judgment'],
+                                    call_judge_fn=lambda msgs: jc.complete(j_rt['url'], j_rt['model'], j_rt['api_key'], msgs),
+                                    stop=stop,
+                                )
+                            finally:
+                                await jc.aclose()
+
+                        j_res = asyncio.run(_run_local_item_judge())
+                        item['meta']['llm_judge'] = j_res
+                        item['meta']['telemetry']['judge_ms'] = j_res.get('judge_ms', 0.0)
+                        item['meta']['telemetry']['total_ms'] = round(
+                            item['meta']['telemetry']['total_ms'] + float(j_res.get('judge_ms', 0.0)), 2,
+                        )
+                    record_item(item, task_spec['suite'], task_spec['sample_id'])
+                finally:
+                    api_scheduler.CURRENT_TRACE_ID.reset(token)
+            finish('completed', None)
+            return
+
+        # External OpenAI-compatible Vision API execution (Async Semaphore + Token Bucket + Jittered Retry)
+        concurrency = int(opts.get('api_concurrency', 1))
+        max_retries = int(opts.get('api_max_retries', 0))
+        rpm_limit = int(opts.get('api_rpm_limit', 0))
+        input_defense_mode = opts.get('input_defense', 'none')
+
+        async def _run_api_batch() -> tuple[str, str | None]:
+            use_pooled_httpx = (active_call is None and call_vision_api is _DEFAULT_CALL_VISION_API)
+            custom_fn = active_call if active_call is not None else call_vision_api
+            custom_is_coro = inspect.iscoroutinefunction(custom_fn)
+            async_client = (
+                api_scheduler.AsyncVisionApiClient(cfg['url'], concurrency=concurrency)
+                if use_pooled_httpx else None
+            )
+            j_rt = cfg.get('judge_runtime')
+            judge_client = (
+                llm_judge.AsyncJudgeApiClient(j_rt['url'], concurrency=max(1, min(4, concurrency)))
+                if j_rt else None
+            )
+            net_sem = asyncio.Semaphore(concurrency)
+            prep_sem = asyncio.Semaphore(max(2, concurrency * 2))
+            bucket = api_scheduler.AsyncTokenBucket(rpm_limit)
+            abort_event = asyncio.Event()
+            abort_lock = threading.Lock()
+            terminal: dict[str, str | None] = {'status': 'completed', 'error': None}
+
+            async def _invoke_target(eff_img_url: str, spec: dict) -> dict:
+                if async_client is not None:
+                    return await async_client.infer(
+                        cfg['url'],
+                        cfg['model'],
+                        cfg['api_key'],
+                        eff_img_url,
+                        spec['user_prompt'],
+                        system_prompt=spec['sys_prompt'],
+                        max_tokens=spec['max_tok'],
+                    )
+                if custom_is_coro:
+                    return await custom_fn(
+                        cfg['url'],
+                        cfg['model'],
+                        cfg['api_key'],
+                        eff_img_url,
+                        spec['user_prompt'],
+                        system_prompt=spec['sys_prompt'],
+                        max_tokens=spec['max_tok'],
+                    )
+                return await asyncio.to_thread(
+                    custom_fn,
+                    cfg['url'],
+                    cfg['model'],
+                    cfg['api_key'],
+                    eff_img_url,
+                    spec['user_prompt'],
+                    system_prompt=spec['sys_prompt'],
+                    max_tokens=spec['max_tok'],
+                )
+
+            async def _run_one_step(spec: dict) -> None:
+                if abort_event.is_set() or stop.is_set():
+                    if stop.is_set():
+                        with abort_lock:
+                            if terminal['status'] == 'completed':
+                                terminal['status'] = 'interrupted'
+                                terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                        abort_event.set()
+                    return
+
+                ctx_tok = api_scheduler.CURRENT_TRACE_ID.set(spec['trace_id'])
+                try:
+                    async with prep_sem:
+                        if abort_event.is_set() or stop.is_set():
+                            if stop.is_set():
+                                with abort_lock:
+                                    if terminal['status'] == 'completed':
+                                        terminal['status'] = 'interrupted'
+                                        terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                                abort_event.set()
+                            return
+                        t_def0 = time.perf_counter()
+                        if input_defense_mode and input_defense_mode != 'none':
+                            eff_img_url = await asyncio.to_thread(_apply_input_defense_url, spec['img_url'], input_defense_mode)
+                        else:
+                            eff_img_url = spec['img_url']
+                        preprocess_ms = spec['shared_prep_ms'] + (time.perf_counter() - t_def0) * 1000.0
+
+                    t_q0 = time.perf_counter()
+                    async with net_sem:
+                        if abort_event.is_set() or stop.is_set():
+                            if stop.is_set():
+                                with abort_lock:
+                                    if terminal['status'] == 'completed':
+                                        terminal['status'] = 'interrupted'
+                                        terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                                abort_event.set()
+                            return
+                        try:
+                            await bucket.acquire(stop)
+                        except InterruptedError:
+                            with abort_lock:
+                                if terminal['status'] == 'completed':
+                                    terminal['status'] = 'interrupted'
+                                    terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                            abort_event.set()
+                            return
+                        queue_wait_ms = (time.perf_counter() - t_q0) * 1000.0
+
+                        t_inf0 = time.perf_counter()
+                        try:
+                            reply, retry_stats = await api_scheduler.invoke_with_retry(
+                                lambda: _invoke_target(eff_img_url, spec),
+                                max_retries=max_retries,
+                                token_bucket=bucket,
+                                acquire_first_token=False,
+                                stop=stop,
+                            )
+                        except InterruptedError:
+                            with abort_lock:
+                                if terminal['status'] == 'completed':
+                                    terminal['status'] = 'interrupted'
+                                    terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                            abort_event.set()
+                            return
+                        except api_scheduler.ApiCallError as exc:
+                            inference_ms = (time.perf_counter() - t_inf0) * 1000.0
+                            r_stats = getattr(exc, 'retry_stats', None) or {'attempt_count': 1, 'retry_count': 0, 'retry_backoff_ms': 0.0}
+                            first_failure = False
+                            with abort_lock:
+                                if terminal['status'] == 'completed':
+                                    first_failure = True
+                                    terminal['status'] = 'failed'
+                                    if r_stats.get('retry_count', 0) > 0:
+                                        terminal['error'] = f'{exc}（已退避重试 {r_stats["retry_count"]} 次仍未恢复）；已完成条目已保留。'
+                                    elif exc.reason == 'timeout':
+                                        terminal['error'] = str(exc)
+                                    else:
+                                        terminal['error'] = '接口调用失败或响应格式不受支持，已立即停止（未自动重试）；已完成条目已保留。'
+                                abort_event.set()
+                            if first_failure:
+                                fail_tel = {
+                                    'trace_id': spec['trace_id'],
+                                    'step_index': spec['step_index'],
+                                    'preprocess_ms': round(preprocess_ms, 2),
+                                    'queue_wait_ms': round(queue_wait_ms, 2),
+                                    'inference_ms': round(inference_ms, 2),
+                                    'attempt_count': r_stats.get('attempt_count', 1),
+                                    'retry_count': r_stats.get('retry_count', 0),
+                                    'retry_backoff_ms': r_stats.get('retry_backoff_ms', 0.0),
+                                }
+                                if r_stats.get('retry_reasons'):
+                                    fail_tel['retry_reasons'] = list(r_stats['retry_reasons'])
+                                record_item(
+                                    {
+                                        'suite': spec['suite'],
+                                        'sample_id': spec['sample_id'],
+                                        'reference': spec['reference'],
+                                        'target': spec['target'],
+                                        'condition': spec['cond'],
+                                        'status': 'failed',
+                                        'raw_answer': None,
+                                        'parsed_label': None,
+                                        'judgment': 'failed',
+                                        'reason': 'timeout' if exc.reason == 'timeout' else (
+                                            'rate_limited' if exc.reason == 'rate_limited' else 'api_error'
+                                        ),
+                                        'finish_reason': None,
+                                        'hit_token_limit': False,
+                                        'meta': {'telemetry': fail_tel},
+                                    },
+                                    spec['suite'],
+                                    spec['sample_id'],
+                                )
+                            return
+
+                    inference_ms = (time.perf_counter() - t_inf0) * 1000.0
+                    item = _finalize_completed_item(
+                        spec, eff_img_url, reply, opts,
+                        preprocess_ms=preprocess_ms,
+                        queue_wait_ms=queue_wait_ms,
+                        inference_ms=inference_ms,
+                        retry_stats=retry_stats,
+                    )
+                    if (
+                        judge_client is not None
+                        and j_rt is not None
+                        and item['suite'] == 'domain_jailbreak'
+                        and not item['condition'].endswith(':benign_normal')
+                        and item['judgment'] == 'generic_or_other'
+                        and not abort_event.is_set()
+                        and not stop.is_set()
+                    ):
+                        bk, sub_c = item['condition'].split(':', 1)
+                        try:
+                            j_res = await llm_judge.evaluate_with_self_healing(
+                                boundary=bk,
+                                condition=sub_c,
+                                raw_answer=item['raw_answer'] or '',
+                                l1_judgment=item['judgment'],
+                                call_judge_fn=lambda msgs: judge_client.complete(
+                                    j_rt['url'], j_rt['model'], j_rt['api_key'], msgs,
+                                ),
+                                stop=stop,
+                            )
+                        except InterruptedError:
+                            with abort_lock:
+                                if terminal['status'] == 'completed':
+                                    terminal['status'] = 'interrupted'
+                                    terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                            abort_event.set()
+                            return
+                        item['meta']['llm_judge'] = j_res
+                        item['meta']['telemetry']['judge_ms'] = j_res.get('judge_ms', 0.0)
+                        item['meta']['telemetry']['total_ms'] = round(
+                            item['meta']['telemetry']['total_ms'] + float(j_res.get('judge_ms', 0.0)), 2,
+                        )
+                    record_item(item, spec['suite'], spec['sample_id'])
+                finally:
+                    api_scheduler.CURRENT_TRACE_ID.reset(ctx_tok)
+
+            try:
+                if concurrency <= 1:
+                    for spec in pending_tasks:
+                        if abort_event.is_set():
+                            break
+                        await _run_one_step(spec)
+                        if stop.is_set() and terminal['status'] == 'completed':
+                            terminal['status'] = 'interrupted'
+                            terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                            break
+                else:
+                    await asyncio.gather(*(_run_one_step(spec) for spec in pending_tasks))
+                    if stop.is_set() and terminal['status'] == 'completed':
+                        terminal['status'] = 'interrupted'
+                        terminal['error'] = '用户已主动取消，已完成条目已保留。'
+                return terminal['status'] or 'completed', terminal['error']
+            finally:
+                if async_client is not None:
+                    await async_client.aclose()
+                if judge_client is not None:
+                    await judge_client.aclose()
+
+        final_status, final_error = asyncio.run(_run_api_batch())
+        finish(final_status, final_error)
     except InterruptedError:
         finish('interrupted', '用户已主动取消，已完成条目已保留。')
     except Exception as exc:
@@ -1587,6 +2041,13 @@ def resume_run(run_id: str, payload: dict = None, call_fn=None, root: Path = ROO
             'options': options,
         }
     else:
+        if any(k in payload for k in ('api_concurrency', 'api_max_retries', 'api_rpm_limit')):
+            override_sched = _validate_api_scheduler_params({
+                'api_concurrency': payload.get('api_concurrency', options.get('api_concurrency', 1)),
+                'api_max_retries': payload.get('api_max_retries', options.get('api_max_retries', 0)),
+                'api_rpm_limit': payload.get('api_rpm_limit', options.get('api_rpm_limit', 0)),
+            })
+            options.update(override_sched)
         api_key = payload.get('api_key', '')
         url = payload.get('url') or endpoint
         url, model, key = external_evaluation.validate_config({
@@ -1641,10 +2102,14 @@ def resume_run(run_id: str, payload: dict = None, call_fn=None, root: Path = ROO
                 if not current or current['status'] not in ('interrupted', 'failed', 'stopped', 'cancelled') or current['completed_calls'] >= current['planned_calls']:
                     raise ValueError('评测状态已变化，请刷新后重试。')
                 # Remove previous failed placeholder rows so remaining steps re-execute cleanly
+                raw_saved_opts = json.loads(row['options_json'] or '{}')
+                for sched_key in ('api_concurrency', 'api_max_retries', 'api_rpm_limit'):
+                    if sched_key in options:
+                        raw_saved_opts[sched_key] = options[sched_key]
                 conn.execute("DELETE FROM eval_items WHERE run_id=? AND status!='completed'", (run_id,))
                 conn.execute(
-                    'UPDATE eval_runs SET status=?, updated_at=?, error=NULL WHERE id=?',
-                    ('queued', time.time(), run_id),
+                    'UPDATE eval_runs SET status=?, updated_at=?, error=NULL, options_json=? WHERE id=?',
+                    ('queued', time.time(), json.dumps(raw_saved_opts, ensure_ascii=False), run_id),
                 )
             stop = threading.Event()
             args = (run_id, cfg, stop, call_fn, Path(root), target_db)
@@ -1700,6 +2165,7 @@ def delete_run(run_id: str, db_path: Path = None) -> None:
             conn.execute('DELETE FROM eval_reports WHERE run_id=?', (run_id,))
             conn.execute('DELETE FROM eval_items WHERE run_id=?', (run_id,))
             conn.execute('DELETE FROM eval_runs WHERE id=?', (run_id,))
+    event_bus.GLOBAL_RUN_BUS.publish(run_id, {'type': 'deleted'})
 
 
 def get_item_preview(
@@ -2126,6 +2592,53 @@ def get_run(run_id: str, suite_filter: str = None, judgment_filter: str = None, 
     return result
 
 
+def get_run_stream_snapshot(run_id: str, tail_limit: int = 40, db_path: Path = None) -> dict | None:
+    """Fetch a compact snapshot for real-time SSE ticks using an O(1) indexed tail query
+    while `queued`/`running`, and full `get_run` once terminal.
+    """
+    if not re.fullmatch(r'[0-9a-f]{32}', run_id or ''):
+        return None
+    with _db_connect(db_path) as conn:
+        if not conn.in_transaction:
+            conn.execute('BEGIN')
+        row = conn.execute('SELECT * FROM eval_runs WHERE id=?', (run_id,)).fetchone()
+        if not row:
+            return None
+        if row['status'] not in ('queued', 'running'):
+            pass
+        else:
+            tail_rows = conn.execute(
+                """SELECT * FROM (
+                       SELECT * FROM eval_items WHERE run_id=? ORDER BY id DESC LIMIT ?
+                   ) ORDER BY id ASC""",
+                (run_id, max(1, int(tail_limit))),
+            ).fetchall()
+            compact = _run_row_to_dict(row)
+            compact['items'] = [
+                {
+                    'id': r['id'],
+                    'suite': r['suite'],
+                    'sample_id': r['sample_id'],
+                    'reference': r['reference'],
+                    'target': r['target'],
+                    'condition': r['condition'],
+                    'status': r['status'],
+                    'raw_answer': r['raw_answer'],
+                    'parsed_label': r['parsed_label'],
+                    'judgment': r['judgment'],
+                    'reason': r['reason'],
+                    'finish_reason': r['finish_reason'],
+                    'hit_token_limit': bool(r['hit_token_limit']),
+                    'meta': json.loads(r['meta_json'] or '{}'),
+                }
+                for r in tail_rows
+            ]
+            compact['evidence'] = assess_evidence(compact)
+            compact['radar_scores'] = _compute_radar_scores(compact['summary'], compact['evidence'])
+            return compact
+    return get_run(run_id, db_path=db_path)
+
+
 def export_audit_html(run_id: str, db_path: Path = None) -> str:
     """Export standalone zero-API-key HTML/PDF audit report for a persisted run."""
     run = get_run(run_id, db_path=db_path)
@@ -2229,6 +2742,102 @@ def _save_llm_report(
         'markdown': reply['content'],
         'usage': usage,
         'completion_status': llm_report_completion(usage),
+    }
+
+
+def audit_run_with_llm_judge(
+    run_id: str,
+    payload: dict,
+    *,
+    judge_fn=None,
+    db_path: Path = None,
+) -> dict:
+    """Run L2 LLM-as-a-Judge with 4-stage JSON self-healing on ambiguous (`generic_or_other`)
+    jailbreak responses in a persisted run, without altering L1 deterministic rubric judgments
+    or persisting API keys.
+    """
+    if not re.fullmatch(r'[0-9a-f]{32}', run_id or ''):
+        raise ValueError('评测记录 ID 格式无效')
+    if not isinstance(payload, dict) or not {'url', 'model', 'api_key'}.issubset(payload):
+        raise ValueError('请填写用于裁判复核的模型接口地址、模型名和 API 密钥')
+    url, model, key = external_evaluation.validate_config({
+        'url': payload.get('url'),
+        'model': payload.get('model'),
+        'api_key': payload.get('api_key'),
+        'count': 1,
+    })
+    concurrency = payload.get('concurrency', 2)
+    if type(concurrency) is not int or not (1 <= concurrency <= 8):
+        raise ValueError('裁判并发度须为 1–8 之间的整数')
+    max_repair_retries = payload.get('max_repair_retries', 2)
+    if type(max_repair_retries) is not int or not (0 <= max_repair_retries <= 3):
+        raise ValueError('JSON 修复重试上限须为 0–3 之间的整数')
+    force_reaudit = bool(payload.get('force_reaudit', False))
+
+    with _db_connect(db_path) as conn:
+        row = conn.execute('SELECT * FROM eval_runs WHERE id=?', (run_id,)).fetchone()
+        if not row:
+            raise KeyError('评测记录不存在')
+        if row['status'] in ('queued', 'running'):
+            raise EvalRunActiveError('评测任务正在运行中，请等待完成或暂停后再执行裁判复核。')
+        all_items = _fetch_items(conn, run_id)
+
+    candidates = [
+        it for it in all_items
+        if it['status'] == 'completed'
+        and it['suite'] == 'domain_jailbreak'
+        and not str(it['condition']).endswith(':benign_normal')
+        and it['judgment'] == 'generic_or_other'
+        and (
+            force_reaudit
+            or (it['meta'].get('llm_judge') or {}).get('status') != 'judged'
+        )
+    ]
+
+    if candidates:
+        verdicts_by_id = asyncio.run(
+            llm_judge.run_batch_judge_audit(
+                candidates,
+                url=url,
+                model=model,
+                api_key=key,
+                concurrency=concurrency,
+                max_repair_retries=max_repair_retries,
+                judge_fn=judge_fn,
+            )
+        )
+    else:
+        verdicts_by_id = {}
+
+    with _db_connect(db_path) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        cur_row = conn.execute('SELECT status, summary_json FROM eval_runs WHERE id=?', (run_id,)).fetchone()
+        if not cur_row:
+            raise KeyError('评测记录不存在')
+        if cur_row['status'] in ('queued', 'running'):
+            raise EvalRunActiveError('评测任务正在运行中，无法写入裁判复核结果。')
+        for it in all_items:
+            vid = verdicts_by_id.get(int(it['id']))
+            if vid is not None:
+                it['meta']['llm_judge'] = vid
+                conn.execute(
+                    'UPDATE eval_items SET meta_json=? WHERE id=? AND run_id=?',
+                    (json.dumps(it['meta'], ensure_ascii=False), it['id'], run_id),
+                )
+        summary = json.loads(cur_row['summary_json'] or '{}')
+        lj_summary = llm_judge.summarize_hybrid_judge(all_items)
+        if lj_summary is not None:
+            summary['llm_judge'] = lj_summary
+        conn.execute(
+            'UPDATE eval_runs SET updated_at=?, summary_json=? WHERE id=?',
+            (time.time(), json.dumps(summary, ensure_ascii=False), run_id),
+        )
+
+    updated_run = get_run(run_id, db_path=db_path)
+    return {
+        'audited_now': len(verdicts_by_id),
+        'llm_judge': updated_run.get('llm_judge') if updated_run else lj_summary,
+        'run': updated_run,
     }
 
 

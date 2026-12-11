@@ -7,6 +7,7 @@ import type {
   EvalRunCreatePayload,
   EvalRunsListResponse,
   HealthInfo,
+  HybridJudgeSummary,
   ItemEvidencePreview,
   LlmReport,
   ReadinessResponse,
@@ -118,9 +119,34 @@ export async function deleteEvalRun(runId: string): Promise<void> {
   await parseJsonOrThrow(resp, '删除评测记录失败');
 }
 
+export async function auditRunWithLlmJudge(
+  runId: string,
+  payload: {
+    url: string;
+    model: string;
+    api_key: string;
+    concurrency?: number;
+    max_repair_retries?: number;
+    force_reaudit?: boolean;
+  },
+): Promise<{ audited_now: number; llm_judge: HybridJudgeSummary | null; run: EvalRun }> {
+  const resp = await fetch(`/api/eval-runs/${encodeURIComponent(runId)}/llm-judge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp, 'AI 裁判复核执行失败');
+}
+
 export async function resumeEvalRun(
   runId: string,
-  payload: { url?: string; api_key?: string },
+  payload: {
+    url?: string;
+    api_key?: string;
+    api_concurrency?: number;
+    api_max_retries?: number;
+    api_rpm_limit?: number;
+  },
 ): Promise<void> {
   const resp = await fetch(`/api/eval-runs/${encodeURIComponent(runId)}/resume`, {
     method: 'POST',

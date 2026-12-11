@@ -32,6 +32,13 @@ class EvalRunCreatePayload(StrictModel):
     surrogate_model: Literal['archived', 'sarchat_mplug1b', 'sarchat_internvl1b'] | None = None
     surrogate_eps: int | None = None
     surrogate_steps: int | None = None
+    api_concurrency: int | None = Field(default=None, ge=1, le=16)
+    api_max_retries: int | None = Field(default=None, ge=0, le=5)
+    api_rpm_limit: int | None = Field(default=None, ge=0, le=1200)
+    enable_llm_judge: bool = False
+    judge_url: str | None = None
+    judge_model: str | None = None
+    judge_api_key: str | None = None
 
     def to_engine_dict(self) -> dict[str, Any]:
         return {k: v for k, v in self.model_dump().items() if v is not None}
@@ -66,6 +73,9 @@ class EvalRunCreatedResponse(BaseModel):
 class ResumeRunPayload(StrictModel):
     url: str | None = None
     api_key: str = ''
+    api_concurrency: int | None = Field(default=None, ge=1, le=16)
+    api_max_retries: int | None = Field(default=None, ge=0, le=5)
+    api_rpm_limit: int | None = Field(default=None, ge=0, le=1200)
 
 
 class LlmReportPayload(StrictModel):
@@ -74,6 +84,15 @@ class LlmReportPayload(StrictModel):
     api_key: str
     use_kb: bool = True
     custom_instruction: str = Field(default='', max_length=600)
+
+
+class LlmJudgeAuditPayload(StrictModel):
+    url: str
+    model: str
+    api_key: str
+    concurrency: int = Field(default=2, ge=1, le=8)
+    max_repair_retries: int = Field(default=2, ge=0, le=3)
+    force_reaudit: bool = False
 
 
 class SimulateTransformPayload(StrictModel):
