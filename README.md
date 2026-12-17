@@ -74,25 +74,34 @@ python -m platform_app smoke --db .work/sarsec-smoke/runs.sqlite3 --output-dir .
 
 ## 系统架构
 
+![SAR Security Workbench 系统总体架构与技术栈映射图，展示交互入口层、FastAPI 评测编排核心层、双推理后端显存隔离层以及 SQLite/审计/Docker 交付底座](.github/assets/workbench-architecture.png)
+
 ```mermaid
 flowchart LR
-    UI["Web 工作台<br/>React + TypeScript"]
-    CLI["命令行<br/>评测 · 防护对照 · 门禁"]
-    API["FastAPI<br/>请求校验 · SSE"]
-    Engine["评测引擎<br/>样本与条件 · 评分与护栏"]
-    Models["推理后端<br/>本地模型进程或兼容视觉 API"]
-    Store[("SQLite<br/>运行 · 原答 · 报告")]
-    Reports["审计产物<br/>HTML · JSON"]
+    UI["Web 工作台<br/>React 19 + TypeScript"]
+    CLI["CLI 与回归门禁<br/>评测 · 防护对照 · Playwright"]
+    API["FastAPI + Pydantic v2<br/>契约校验 · 事件驱动 SSE 总线"]
+    Engine["评测编排与预处理<br/>Pillow / NumPy · to_thread"]
+    Sched["异步并发限流调度<br/>Asyncio + HTTPX · 信号量 + 令牌桶"]
+    Judge["混合安全护栏<br/>L1 双语正则 · L2 四步 JSON 自愈"]
+    Surr["在线代理子进程<br/>PyTorch + Transformers 仅视觉编码器"]
+    Models["双推理后端<br/>本地 VLM 子进程 / 兼容视觉 API"]
+    Store[("SQLite 3<br/>运行 · SHA-256 指纹 · VPM 缓存")]
+    Reports["审计与容器交付<br/>HTML / PDF / JSON · Docker"]
 
-    UI <-->|"请求与进度"| API
-    API --> Engine
+    UI <-->|"REST 请求 / SSE 推流"| API
     CLI --> Engine
-    Engine <-->|"输入与回答"| Models
-    Engine <-->|"持久化与读取"| Store
+    API --> Engine
+    Engine <-->|"分时生成扰动"| Surr
+    Engine --> Sched
+    Sched <-->|"推理调用"| Models
+    Engine --> Judge
+    Judge <-->|"边缘语义复核"| Models
+    Engine <-->|"持久化与断点续跑"| Store
     Engine --> Reports
 ```
 
-FastAPI 托管编译后的前端。[前端源码](frontend/)负责配置、进度和证据交互，[后端与评测引擎](platform_app/)负责推理编排、数据持久化、判读与报告。浏览器使用 SSE 接收评测进度，连接中断后回退到轮询。
+FastAPI 托管编译后的前端（支持多阶段 `Dockerfile` 构建非 `root` 容器镜像）。[前端源码](frontend/)（`React 19 + TypeScript`）负责评测配置、`EventSource` SSE 实时进度订阅（断线自动回退至 `1.5s` 轮询）与图像指纹/残差证据交互；[后端与评测引擎](platform_app/)负责 `Pillow / NumPy` 异步线程预处理、`HTTPX` 连接池双层限流退避调度、6 GB 显卡独立子进程分时解耦（`PyTorch + HuggingFace Transformers`）、`SAR-SecGuard` 两级混合护栏与四步 JSON 自愈、SQLite 数据持久化及脱敏报告导出。
 
 ## 固定配对的防护对照
 

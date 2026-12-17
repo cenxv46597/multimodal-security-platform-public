@@ -334,7 +334,7 @@ def check_gpu_available():
 class LocalModelSession:
     """Manages a persistent offline local VLM subprocess with real timeout and cancel support."""
 
-    def __init__(self, model_id: str, root: Path = ROOT, stop: threading.Event = None, load_timeout: float = 300.0):
+    def __init__(self, model_id: str, root: Path = ROOT, stop: threading.Event = None, load_timeout: float = 600.0):
         self.model_id = model_id
         self.root = Path(root)
         py_exe = self.root / '.venv-internvl/Scripts/python.exe'
@@ -359,7 +359,7 @@ class LocalModelSession:
             self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
             self._reader.start()
 
-            ready_line = self._read_line(timeout=load_timeout, stop=stop, phase='模型加载')
+            ready_line = self._read_line(timeout=load_timeout, stop=stop, phase='加载')
             if not ready_line:
                 try:
                     err = self.stderr_path.read_text(encoding='utf-8', errors='replace').strip()[-400:]
